@@ -1,0 +1,21 @@
+name: Deploy dubbing studio
+on:
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Deploy to Modal
+        working-directory: dubbing_server
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+        run: |
+          pip install modal
+          export FIREBASE_PROJECT_ID=$(python -c "import json;print(json.load(open('../google-services.json'))['project_info']['project_id'])")
+          modal deploy dub_modal.py

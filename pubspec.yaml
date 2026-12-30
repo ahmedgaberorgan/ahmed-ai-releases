@@ -1,0 +1,60 @@
+name: ai_app
+description: "AI assistant app (chat, vision, image generation, speech to text)"
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.3.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  http: ^1.2.0
+  image_picker: ^1.0.0
+  record: ^6.2.1
+  path_provider: ^2.1.0
+  flutter_secure_storage: ^11.2.0
+  flutter_pcm_sound: ^3.3.3
+  gpt_markdown: ^1.4.2
+  archive: ^4.7.1
+  file_selector: ^1.1.0
+  audioplayers: ^6.8.1
+  # share_plus 13 and flutter_secure_storage 11 are required, not chosen:
+  # file_picker 13.6 -> windows_file_picker needs win32 ^6, share_plus 12 needs win32 ^5,
+  # and a win32 override either way breaks the other side's Dart at compile time.
+  share_plus: ^13.3.1
+  ffmpeg_kit_flutter_new: ^6.0.0
+  url_launcher: ^6.3.3
+  camera: ^0.12.2
+  firebase_core: ^5.3.0
+  firebase_auth: ^7.2.0
+  cloud_firestore: ^7.3.0
+  firebase_app_check: ^0.5.3
+  google_sign_in: ^7.2.0
+  in_app_purchase: ^3.3.2
+  flutter_local_notifications: ^19.0.0
+  timezone: ^0.10.0
+  file_picker: ^13.6.0
+  google_mlkit_text_recognition: ^1.0.3
+  tesseract_ocr: ^0.6.0
+  flutter_tts: ^4.2.5
+  sensors_plus: ^7.1.1
+  tflite_flutter: ^0.12.1
+  wakelock_plus: ^1.8.0
+  flutter_contacts: ^2.6.4
+  image: ^4.14.0
+  webview_flutter: ^4.14.1
+
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true
+  # موديلات على الجهاز: الكشف 300×300، والعمق 192. 256 اختياري.
+  assets:
+    - assets/detect.tflite
+    - assets/midas192.tflite
+    - assets/tessdata_config.json
+    - assets/tessdata/

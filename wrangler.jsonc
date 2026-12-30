@@ -1,0 +1,9 @@
+{
+  "name": "ahmed-ai", // لو عندك Worker قديم اكتب اسمه هنا
+  "main": "server/worker.js",
+  "compatibility_date": "2026-12-01",
+  "ai": { "binding": "AI" },
+  // هات الـ id من: npx wrangler kv namespace create LIMITS
+  "kv_namespaces": [{ "binding": "LIMITS", "id": "PUT_KV_ID_HERE" }],
+  "vars": { "FREE_PER_USER": "20", "FREE_GLOBAL": "300", "FREE_GOOGLE_ONLY": "false" }
+}

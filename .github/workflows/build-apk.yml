@@ -1,0 +1,462 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      split_abi:
+        description: "ابنِ نسخة arm64 لوحدها وارفعها على نفس الريلز بدل ما تعمل ريلز جديد"
+        type: boolean
+        default: false
+      release_tag:
+        description: "التاج اللي هيترفع عليه (مثال v1.0.0-b47)"
+        type: string
+        required: false
+        default: ""
+      build_number:
+        description: "رقم البناء (افتراضي: رقم التشغيل)"
+        type: string
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      BUILD_NO: ${{ inputs.build_number || github.run_number }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free up disk space on the runner
+        run: |
+          set -euo pipefail
+          echo "before:"; df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL \
+                      /usr/local/share/chromium /opt/google/chrome /opt/microsoft/msedge \
+                      /usr/local/lib/android/sdk/system-images 2>/dev/null || true
+          sudo docker image prune --all --force 2>/dev/null || true
+          sudo apt-get clean 2>/dev/null || true
+          echo "after:"; df -h / | tail -1
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Scaffold the android project
+        run: |
+          flutter create --org com.ahmedgaber --project-name ai_app --platforms=android /tmp/scaffold
+          cp -r /tmp/scaffold/android .
+          cp /tmp/scaffold/.gitignore . 2>/dev/null || true
+          python3 - <<'PY'
+          import pathlib
+          root = pathlib.Path('android/build.gradle.kts')
+          if not root.exists():
+              root = pathlib.Path('android/build.gradle')
+          text = root.read_text()
+          settings = pathlib.Path('android/settings.gradle.kts')
+          if not settings.exists():
+              settings = pathlib.Path('android/settings.gradle')
+          st = settings.read_text()
+          if 'com.google.gms.google-services' not in st:
+              decl = 'id("com.google.gms.google-services") version "4.4.4" apply false'
+              out = []
+              placed = False
+              for line in st.split(chr(10)):
+                  out.append(line)
+                  if not placed and 'dev.flutter.flutter-plugin-loader' in line:
+                      out.append('    ' + decl)
+                      placed = True
+              if not placed:
+                  st = st.replace('plugins {', 'plugins {' + chr(10) + '    ' + decl, 1)
+              else:
+                  st = chr(10).join(out)
+              settings.write_text(st)
+          appgradle = pathlib.Path('android/app/build.gradle.kts')
+          if not appgradle.exists():
+              appgradle = pathlib.Path('android/app/build.gradle')
+          at = appgradle.read_text()
+          if 'com.google.gms.google-services' not in at:
+              at = at.replace('plugins {', 'plugins {\n    id("com.google.gms.google-services")', 1)
+              appgradle.write_text(at)
+          print('google-services plugin wired')
+          block = ('\nsubprojects {\n'
+                   '    tasks.configureEach {\n'
+                   '        if (name.startsWith("lint")) enabled = false\n'
+                   '    }\n'
+                   '}\n')
+          if 'name.startsWith("lint")' not in text:
+              root.write_text(text + block)
+          print('lint tasks disabled for the release build (AGP lint crashes on plugin modules)')
+          PY
+
+      - name: Tune Gradle for the runner
+        run: |
+          set -euo pipefail
+          cat >> android/gradle.properties <<'EOF'
+
+          org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8
+          org.gradle.parallel=false
+          org.gradle.workers.max=2
+          kotlin.daemon.jvmargs=-Xmx2g
+          EOF
+          echo "gradle.properties:"; cat android/gradle.properties
+
+      - name: Patch the android host
+        run: |
+          python3 ci/patch_android.py
+          # his own AndroidManifest.xml replaces the patched one (it is a superset:
+          # same permissions, queries, receivers and service, plus his label,
+          # MY_PACKAGE_REPLACED, singleTask, no showWhenLocked/turnScreenOn and
+          # the ACTION_SEND share filter)
+          cp android_host/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+          python3 -c "import xml.etree.ElementTree as ET; ET.parse('android/app/src/main/AndroidManifest.xml'); print('manifest replaced with his, parses OK')"
+          mkdir -p android/app/src/main/kotlin/com/ahmedgaber/ai_app
+          cp android_host/MainActivity.kt android/app/src/main/kotlin/com/ahmedgaber/ai_app/MainActivity.kt
+          echo "host MainActivity in place:"
+          head -1 android/app/src/main/kotlin/com/ahmedgaber/ai_app/MainActivity.kt
+
+      - name: Pin minSdk to 24
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          p = pathlib.Path('android/app/build.gradle.kts')
+          if not p.exists():
+              p = pathlib.Path('android/app/build.gradle')
+          t = p.read_text()
+          if 'minSdk = flutter.minSdkVersion' in t:
+              t = t.replace('minSdk = flutter.minSdkVersion', 'minSdk = 24')
+          elif 'minSdkVersion flutter.minSdkVersion' in t:
+              t = t.replace('minSdkVersion flutter.minSdkVersion', 'minSdkVersion 24')
+          else:
+              sys.exit('FAILED: could not find the generated minSdk line')
+          p.write_text(t)
+          print('minSdk now:', [l.strip() for l in t.split(chr(10)) if 'minSdk' in l])
+          PY
+
+      - name: Write Firebase config
+        env:
+          GS_B64: ${{ secrets.GOOGLE_SERVICES_JSON_B64 }}
+          FB_ENV: ${{ secrets.FIREBASE_OPTIONS_ENV }}
+        run: |
+          set -euo pipefail
+          if [ -z "${FB_ENV:-}" ]; then
+            echo "::error::FIREBASE_OPTIONS_ENV is missing; refusing to build without it."
+            exit 1
+          fi
+          # The committed file wins: it is the Google-ready config, and committing it
+          # means a build can never silently fall back to an older one.
+          if [ -f google-services.json ]; then
+            cp google-services.json android/app/google-services.json
+            echo "google-services.json: from the repo"
+          elif [ -n "${GS_B64:-}" ]; then
+            printf '%s' "$GS_B64" | base64 -d > android/app/google-services.json
+            echo "google-services.json: from the secret"
+          else
+            echo "::error::No google-services.json in the repo and no secret to fall back on."
+            exit 1
+          fi
+          python3 -c "import json;d=json.load(open('android/app/google-services.json'));c=d['client'][0];print('project',d['project_info']['project_id'],'package',c['client_info']['android_client_info']['package_name'],'oauth_clients',len(c.get('oauth_client',[])))" 
+          printf '%s\n' "$FB_ENV" > /tmp/fb.env
+          python3 - <<'PY'
+          import pathlib
+          keys = [l.split('=', 1)[0] for l in pathlib.Path('/tmp/fb.env').read_text().splitlines() if '=' in l]
+          src = (
+              "import 'package:firebase_core/firebase_core.dart' show FirebaseOptions;\n\n"
+              "class DefaultFirebaseOptions {\n"
+              "  static FirebaseOptions get currentPlatform => android;\n\n"
+              "  static const FirebaseOptions android = FirebaseOptions(\n"
+              "    apiKey: String.fromEnvironment('FB_API_KEY'),\n"
+              "    appId: String.fromEnvironment('FB_APP_ID'),\n"
+              "    messagingSenderId: String.fromEnvironment('FB_SENDER_ID'),\n"
+              "    projectId: String.fromEnvironment('FB_PROJECT_ID'),\n"
+              "    storageBucket: String.fromEnvironment('FB_STORAGE_BUCKET'),\n"
+              "  );\n"
+              "}\n"
+          )
+          pathlib.Path('lib/firebase_options.dart').write_text(src)
+          print('firebase_options.dart written; secret keys:', sorted(keys))
+          PY
+
+      - name: Restore the release signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEY_PROPERTIES_B64: ${{ secrets.KEY_PROPERTIES_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_BASE64:-}" ] || [ -z "${KEY_PROPERTIES_B64:-}" ]; then
+            echo "::error::Signing secrets are missing. Refusing to build an APK that would silently fall back to the debug key."
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > android/app/upload-keystore.jks
+          printf '%s' "$KEY_PROPERTIES_B64" | base64 -d > android/key.properties
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          kts = pathlib.Path('android/app/build.gradle.kts')
+          groovy = pathlib.Path('android/app/build.gradle')
+          target = kts if kts.exists() else groovy
+          text = target.read_text()
+          print('patching', target)
+
+          if target == kts:
+              if 'val keystoreProperties' not in text:
+                  header = (
+                      'import java.util.Properties\n'
+                      'import java.io.FileInputStream\n\n'
+                      'val keystoreProperties = Properties()\n'
+                      'val keystorePropertiesFile = rootProject.file("key.properties")\n'
+                      'if (keystorePropertiesFile.exists()) {\n'
+                      '    keystoreProperties.load(FileInputStream(keystorePropertiesFile))\n'
+                      '}\n\n'
+                  )
+                  text = header + text
+              block = (
+                  '    signingConfigs {\n'
+                  '        create("release") {\n'
+                  '            keyAlias = keystoreProperties["keyAlias"] as String\n'
+                  '            keyPassword = keystoreProperties["keyPassword"] as String\n'
+                  '            storeFile = file(keystoreProperties["storeFile"] as String)\n'
+                  '            storePassword = keystoreProperties["storePassword"] as String\n'
+                  '        }\n'
+                  '    }\n\n'
+              )
+              if 'create("release")' not in text:
+                  idx = text.index('android {')
+                  text = text[:idx] + 'android {\n' + block + text[idx + len('android {'):]
+              if 'signingConfig = signingConfigs.getByName("debug")' not in text:
+                  sys.exit('FAILED: could not find the debug signing line to replace')
+              text = text.replace('signingConfig = signingConfigs.getByName("debug")',
+                                  'signingConfig = signingConfigs.getByName("release")')
+          else:
+              if 'keystoreProperties' not in text:
+                  header = (
+                      'def keystoreProperties = new Properties()\n'
+                      'def keystorePropertiesFile = rootProject.file("key.properties")\n'
+                      'if (keystorePropertiesFile.exists()) {\n'
+                      '    keystoreProperties.load(new FileInputStream(keystorePropertiesFile))\n'
+                      '}\n\n'
+                  )
+                  text = header + text
+              block = (
+                  '    signingConfigs {\n'
+                  '        release {\n'
+                  '            keyAlias keystoreProperties["keyAlias"]\n'
+                  '            keyPassword keystoreProperties["keyPassword"]\n'
+                  '            storeFile file(keystoreProperties["storeFile"])\n'
+                  '            storePassword keystoreProperties["storePassword"]\n'
+                  '        }\n'
+                  '    }\n\n'
+              )
+              if 'signingConfigs {' not in text:
+                  idx = text.index('android {')
+                  text = text[:idx] + 'android {\n' + block + text[idx + len('android {'):]
+              if 'signingConfig signingConfigs.debug' not in text:
+                  sys.exit('FAILED: could not find the debug signing line to replace')
+              text = text.replace('signingConfig signingConfigs.debug',
+                                  'signingConfig signingConfigs.release')
+
+          target.write_text(text)
+          assert 'signingConfigs.getByName("release")' in text or 'signingConfig signingConfigs.release' in text
+          print('signing config wired to the repo key')
+          PY
+
+      - name: Dependencies
+        run: flutter pub get
+
+      - name: Fetch the model assets
+        run: |
+          set -euo pipefail
+          mkdir -p assets/tessdata
+          # MiDaS small depth model (63 MB) and the Arabic OCR data (1.4 MB).
+          # Both are binary and too big for git, so they are pulled here, and the
+          # build fails loudly if a download comes back empty.
+          if [ ! -s assets/midas192.tflite ]; then
+            curl -fL --retry 3 --retry-delay 2 -o assets/midas192.tflite \
+              "https://github.com/isl-org/MiDaS/releases/download/v2_1/model_opt.tflite"
+          fi
+          if [ ! -s assets/tessdata/ara.traineddata ]; then
+            curl -fL --retry 3 --retry-delay 2 -o assets/tessdata/ara.traineddata \
+              "https://github.com/tesseract-ocr/tessdata_fast/raw/main/ara.traineddata"
+          fi
+          test -s assets/midas192.tflite
+          test -s assets/tessdata/ara.traineddata
+          ls -l assets assets/tessdata
+
+      - name: Run tests
+        run: flutter test
+
+      - name: Align plugin compileSdk and JVM targets
+        run: |
+          # البلاجنز بتحدد Java وKotlin بأشكال مختلفة (11، 1_8، JVM_11، نصوص)،
+          # وأي خلاف بينهم بيفشل البناء: "Inconsistent JVM-target compatibility".
+          # بنوحّد الكل على compileSdk 36 وJVM 17.
+          python3 - <<'PY'
+          import pathlib, re, os
+          root = pathlib.Path(os.environ.get("PUB_CACHE") or (pathlib.Path.home() / ".pub-cache")) / "hosted" / "pub.dev"
+          files = list(root.glob("*/android/build.gradle")) + list(root.glob("*/android/build.gradle.kts"))
+          touched = []
+          for f in files:
+              t = f.read_text()
+              n = t
+              n = re.sub(r'(compileSdk(?:Version)?\s*(?:=\s*|\s))(\d+)\b',
+                         lambda m: m.group(1) + ("36" if int(m.group(2)) < 34 else m.group(2)), n)
+              n = re.sub(r'JavaVersion\.VERSION_(?:1_8|\d+)', 'JavaVersion.VERSION_17', n)
+              n = re.sub(r'JvmTarget\.JVM_(?:1_8|\d+)', 'JvmTarget.JVM_17', n)
+              n = re.sub(r'(jvmTarget\s*=\s*)([\'"])(?:1_8|\d+)([\'"])',
+                         lambda m: m.group(1) + m.group(2) + "17" + m.group(3), n)
+              if n != t:
+                  f.write_text(n)
+                  touched.append(f.parent.parent.name)
+          print("normalised to compileSdk 36 / JVM 17:", sorted(set(touched)))
+          PY
+
+      - name: Keep R8 out of the release build
+        run: |
+          # R8 بيفشل مع بلاجن ML Kit: كلاسات الياباني والكوري والصيني مش متحزمة
+          # مع النسخة اللاتينية، وبيعتبرها missing classes. بنقفل التصغير عشان
+          # البناء يبقى مضمون، وبنكتب قواعد -dontwarn لو رجعنا نفعّله بعدين.
+          cat > android/app/proguard-rules.pro <<'RULES'
+          -dontwarn com.google.mlkit.**
+          -dontwarn com.google.android.gms.**
+          -keep class com.google.mlkit.** { *; }
+          RULES
+          python3 - <<'PY'
+          import pathlib, re
+          for name in ['android/app/build.gradle.kts', 'android/app/build.gradle']:
+              f = pathlib.Path(name)
+              if not f.exists():
+                  continue
+              kts = name.endswith('.kts')
+              t = f.read_text()
+              t = re.sub(r'(isMinifyEnabled|minifyEnabled)\s*(=\s*)?true',
+                         lambda m: m.group(1) + (' = false' if kts else ' false'), t)
+              t = re.sub(r'(isShrinkResources|shrinkResources)\s*(=\s*)?true',
+                         lambda m: m.group(1) + (' = false' if kts else ' false'), t)
+              if 'isMinifyEnabled' not in t and 'minifyEnabled' not in t:
+                  m = re.search(r'release\s*\{', t)
+                  if m:
+                      ins = '\n            isMinifyEnabled = false\n            isShrinkResources = false' if kts \
+                            else '\n            minifyEnabled false\n            shrinkResources false'
+                      t = t[:m.end()] + ins + t[m.end():]
+              f.write_text(t)
+              print('minify off in', name)
+          PY
+
+      - name: Build release APK
+        env:
+          FB_ENV: ${{ secrets.FIREBASE_OPTIONS_ENV }}
+          DUB_URL: ${{ vars.DUB_URL }}
+        run: |
+          set -euo pipefail
+          DEFINES=""
+          while IFS='=' read -r k v; do
+            if [ -n "$k" ]; then DEFINES="$DEFINES --dart-define=$k=$v"; fi
+          done <<< "$FB_ENV"
+          # The web OAuth client for Google Sign-In. Public by design (it ships in
+          # every client), passed explicitly so the build does not depend on the
+          # google-services plugin exposing default_web_client_id.
+          DEFINES="$DEFINES --dart-define=GOOGLE_CLIENT_ID=9932715948-rigi8ttm86kta5g2mrrtnat6qteo6lj0.apps.googleusercontent.com"
+          # The free-model worker on his Cloudflare account. With this set,
+          # free.dart is live and "auto" falls back to it when there is no key.
+          DEFINES="$DEFINES --dart-define=SERVER_URL=https://ahmed-ai.ahmedgaber2431.workers.dev"
+          # استوديو الدبلجة: المتغير DUB_URL في إعدادات الريبو. لو فاضي الدبلجة العادية
+          if [ -n "${DUB_URL:-}" ]; then DEFINES="$DEFINES --dart-define=DUB_URL=$DUB_URL"; fi
+          echo "passing $(echo "$DEFINES" | wc -c) dart-define chars"
+          if [ "${{ inputs.split_abi }}" = "true" ]; then
+            flutter build apk --release --split-per-abi --build-number "${BUILD_NO}" $DEFINES
+          else
+            flutter build apk --release --build-number "${BUILD_NO}" $DEFINES
+          fi
+
+      - name: Verify the APK is signed with the repo key
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.split_abi }}" = "true" ]; then
+            APK=build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+          else
+            APK=build/app/outputs/flutter-apk/app-release.apk
+          fi
+          APKSIGNER=$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -1)
+          "$APKSIGNER" verify --print-certs "$APK" | tee /tmp/certs.txt
+          # Compare against the keystore this build actually restored, so the check
+          # keeps working when the signing key changes (it used to hardcode one
+          # keystore's fingerprint).
+          KEY_ALIAS=$(grep '^keyAlias=' android/key.properties | cut -d= -f2)
+          KEY_PASS=$(grep '^storePassword=' android/key.properties | cut -d= -f2)
+          EXPECTED=$(keytool -list -v -keystore android/app/upload-keystore.jks -alias "$KEY_ALIAS" -storepass "$KEY_PASS" \
+            | grep -m1 'SHA256:' | sed 's/.*SHA256: //; s/://g' | tr 'A-Z' 'a-z')
+          ACTUAL=$(grep -o 'Signer #1 certificate SHA-256 digest: [0-9a-f]*' /tmp/certs.txt | awk '{print $NF}')
+          echo "keystore fingerprint: ${EXPECTED:-<none>}"
+          echo "apk signer fingerprint: ${ACTUAL:-<none>}"
+          if [ -z "$EXPECTED" ] || [ "$EXPECTED" != "$ACTUAL" ]; then
+            echo "::error::APK is not signed with the repo keystore (fingerprint mismatch)."
+            exit 1
+          fi
+          echo "Signed with the repo keystore."
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai_app-apk
+          path: build/app/outputs/flutter-apk/*.apk
+          retention-days: 30
+
+      - name: Publish the GitHub Release
+        if: ${{ inputs.split_abi != true }}
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+        run: |
+          set -euo pipefail
+          APK=build/app/outputs/flutter-apk/app-release.apk
+          cp "$APK" "Ahmed-AI-1.0.0-b${BUILD_NO}.apk"
+          gh release create "v1.0.0-b${BUILD_NO}" "Ahmed-AI-1.0.0-b${BUILD_NO}.apk" \
+            --repo ahmedgaberorgan/ahmed-ai-releases \
+            --title "Ahmed AI 1.0.0 (build ${BUILD_NO})" \
+            --notes "Ahmed AI for Android, version 1.0.0, build ${BUILD_NO}. Chat, photo analysis, image generation, web search, voice, live voice call and audio studio. Install by opening the APK on the phone and allowing install from unknown sources."
+
+      - name: Upload the arm64 APK to the delivery release
+        if: ${{ inputs.split_abi == true }}
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then echo "::error::release_tag مطلوب"; exit 1; fi
+          SRC=build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+          NAME="${TAG#v}-arm64.apk"
+          cp "$SRC" "$NAME"
+          ls -la "$NAME"
+          gh release upload "$TAG" "$NAME" --repo ahmedgaberorgan/ahmed-ai-releases --clobber
+
+      - name: Publish the APK to the builds branch
+        if: ${{ inputs.split_abi != true }}
+        run: |
+          set -euo pipefail
+          APK=build/app/outputs/flutter-apk/app-release.apk
+          WORK=/tmp/apkpub
+          rm -rf "$WORK"
+          mkdir -p "$WORK"
+          cp "$APK" "$WORK/Ahmed-AI-1.0.0-b${BUILD_NO}.apk"
+          cd "$WORK"
+          ls -l
+          if [ "$(stat -c%s Ahmed-AI-1.0.0-b${BUILD_NO}.apk)" -gt 90000000 ]; then
+            split -b 90m -d -a 2 "Ahmed-AI-1.0.0-b${BUILD_NO}.apk" "Ahmed-AI-1.0.0-b${BUILD_NO}.apk.part"
+            rm "Ahmed-AI-1.0.0-b${BUILD_NO}.apk"
+          fi
+          ls -l
+          git init -q
+          git config user.email "actions@github.com"
+          git config user.name "GitHub Actions"
+          git checkout -q -b builds
+          git add -A
+          git commit -q -m "APK build ${BUILD_NO} from ${GITHUB_SHA:0:7}"
+          git push --force "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" builds:builds

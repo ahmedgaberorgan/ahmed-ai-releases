@@ -1,0 +1,39 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{db}/documents {
+    function signedIn() { return request.auth != null; }
+    function admin() { return signedIn() && exists(/databases/$(db)/documents/admins/$(request.auth.uid)); }
+
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || admin());
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['email', 'banned', 'flags'])
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.banned == false && request.resource.data.flags == 0;
+      allow update: if admin() || (signedIn() && request.auth.uid == uid
+        && resource.data.banned == false
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['flags'])
+        && request.resource.data.flags is int
+        && request.resource.data.flags == resource.data.flags + 1);
+      allow delete: if signedIn() && request.auth.uid == uid && resource.data.banned == false;
+    }
+    match /admins/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+    }
+    match /reports/{id} {
+      allow read: if admin();
+      allow create: if signedIn()
+        && exists(/databases/$(db)/documents/users/$(request.auth.uid))
+        && get(/databases/$(db)/documents/users/$(request.auth.uid)).data.banned == false
+        && request.resource.data.keys().hasOnly(['uid', 'text', 'at'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.text is string
+        && request.resource.data.text.size() > 0
+        && request.resource.data.text.size() <= 500
+        && request.resource.data.at == request.time;
+    }
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

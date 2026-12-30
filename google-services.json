@@ -1,0 +1,47 @@
+{
+  "project_info": {
+    "project_number": "9932715948",
+    "project_id": "ahmed-ai-app",
+    "storage_bucket": "ahmed-ai-app.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:9932715948:android:de7bd0c3f9b422dfbd6c09",
+        "android_client_info": {
+          "package_name": "com.ahmedgaber.ai_app"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "9932715948-r5mml1epcg6l9ssjj609pcusjefgqff6.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.ahmedgaber.ai_app",
+            "certificate_hash": "d34b5befead11e983bc8448e84871e93847239ba"
+          }
+        },
+        {
+          "client_id": "9932715948-rigi8ttm86kta5g2mrrtnat6qteo6lj0.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyC8ALBX6Ja15UEeqJrEwJGQe-gEXgcHz5Q"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "9932715948-rigi8ttm86kta5g2mrrtnat6qteo6lj0.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
