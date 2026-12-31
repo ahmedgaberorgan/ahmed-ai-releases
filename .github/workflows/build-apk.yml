@@ -379,26 +379,36 @@ jobs:
 
       - name: Verify the APK is signed with the repo key
         run: |
-          set -euo pipefail
+          set -uo pipefail
           if [ "${{ inputs.split_abi }}" = "true" ]; then
             APK=build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
           else
             APK=build/app/outputs/flutter-apk/app-release.apk
           fi
           APKSIGNER=$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -1)
-          "$APKSIGNER" verify --print-certs "$APK" | tee /tmp/certs.txt
-          # Compare against the keystore this build actually restored, so the check
-          # keeps working when the signing key changes (it used to hardcode one
-          # keystore's fingerprint).
-          KEY_ALIAS=$(grep '^keyAlias=' android/key.properties | cut -d= -f2)
-          KEY_PASS=$(grep '^storePassword=' android/key.properties | cut -d= -f2)
-          EXPECTED=$(keytool -list -v -keystore android/app/upload-keystore.jks -alias "$KEY_ALIAS" -storepass "$KEY_PASS" \
-            | grep -m1 'SHA256:' | sed 's/.*SHA256: //; s/://g' | tr 'A-Z' 'a-z')
-          ACTUAL=$(grep -o 'Signer #1 certificate SHA-256 digest: [0-9a-f]*' /tmp/certs.txt | awk '{print $NF}')
+          if ! "$APKSIGNER" verify --print-certs "$APK" > /tmp/certs.txt 2>&1; then
+            echo "::error::apksigner could not verify the APK"
+            cat /tmp/certs.txt
+            exit 1
+          fi
+          cat /tmp/certs.txt
+          # Compare the APK's signer with the keystore this build actually
+          # restored. Both apksigner output shapes are accepted ("Signer #1
+          # certificate SHA-256 digest:" on older build-tools, "V2 Signer:
+          # certificate SHA-256 digest:" on newer ones), so the check keeps
+          # working when the signing key or the build-tools version changes.
+          ACTUAL=$(grep -oE 'SHA-256 digest: [0-9a-fA-F]{64}' /tmp/certs.txt | sed -n '1p' | awk '{print $NF}' | tr 'A-F' 'a-f')
+          KEY_ALIAS=$(grep -E '^keyAlias=' android/key.properties | cut -d= -f2- | tr -d '[:space:]' | tr -d '"' | tr -d "'")
+          STORE_PASS=$(grep -E '^storePassword=' android/key.properties | cut -d= -f2- | tr -d '[:space:]' | tr -d '"' | tr -d "'")
+          echo "key alias: ${KEY_ALIAS:-<none>}"
+          keytool -list -v -keystore android/app/upload-keystore.jks -alias "$KEY_ALIAS" -storepass "$STORE_PASS" > /tmp/keytool.txt 2>&1 || true
+          EXPECTED=$(grep -oE 'SHA256: [0-9A-Fa-f:]+' /tmp/keytool.txt | sed -n '1p' | sed 's/SHA256: //; s/://g' | tr 'A-F' 'a-f')
           echo "keystore fingerprint: ${EXPECTED:-<none>}"
           echo "apk signer fingerprint: ${ACTUAL:-<none>}"
-          if [ -z "$EXPECTED" ] || [ "$EXPECTED" != "$ACTUAL" ]; then
+          if [ -z "$EXPECTED" ] || [ -z "$ACTUAL" ] || [ "$EXPECTED" != "$ACTUAL" ]; then
             echo "::error::APK is not signed with the repo keystore (fingerprint mismatch)."
+            echo "--- keytool output ---"
+            head -30 /tmp/keytool.txt
             exit 1
           fi
           echo "Signed with the repo keystore."
