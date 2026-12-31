@@ -45,8 +45,18 @@ Future<List<({double start, String text})>> lyrics(String song) async {
     ..fields['model'] = 'whisper-large-v3-turbo'
     ..fields['response_format'] = 'verbose_json'
     ..files.add(await http.MultipartFile.fromPath('file', song));
-  final d = decode(await http.Response.fromStream(await req.send().timeout(long)));
-  return [for (final s in d['segments'] ?? []) (start: (s['start'] as num).toDouble(), text: (s['text'] as String).trim())];
+  final d = decode(await http.Response.fromStream(await req.send().timeout(long)).timeout(long));
+  final segments = d is Map && d['segments'] is List ? d['segments'] as List : const [];
+  final out = <({double start, String text})>[];
+  for (final s in segments) {
+    if (s is! Map) continue;
+    final start = num.tryParse('${s['start']}')?.toDouble();
+    final text = '${s['text'] ?? ''}'.trim();
+    if (start != null && start.isFinite && text.isNotEmpty) {
+      out.add((start: start, text: text));
+    }
+  }
+  return out;
 }
 
 // ---------- احترافي (مفتاح ElevenLabs بتاع المستخدم) ----------
@@ -101,7 +111,8 @@ Future<void> deleteVoice() async {
   if (id == null || id.isEmpty) return;
   final res = await http.delete(Uri.parse('$_eleven/voices/${Uri.encodeComponent(id)}'),
       headers: {'xi-api-key': await keyOf('ElevenLabs')}).timeout(wait);
-  if (res.statusCode >= 300) decode(res);
+  // لو الصوت اتمسح بالفعل من الموقع (404)، نمسح الـ ID المحلي عشان ما يفضلش معلق
+  if (res.statusCode >= 300 && res.statusCode != 404) decode(res);
   await storage.delete(key: 'voiceId');
 }
 

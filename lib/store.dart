@@ -6,8 +6,10 @@ import 'package:path_provider/path_provider.dart';
 /// ملف JSON لكل حاجة، ولكل مستخدم فولدر لوحده
 Future<File> _file(String name) async {
   if (!RegExp(r'^[a-zA-Z0-9_-]+$').hasMatch(name)) throw ArgumentError('Invalid store name: $name');
+  final uid = FirebaseAuth.instance.currentUser?.uid;
+  if (uid == null) throw 'سجل دخول الأول';
   final root = (await getApplicationDocumentsDirectory()).path;
-  final dir = Directory('$root/data_${FirebaseAuth.instance.currentUser!.uid}');
+  final dir = Directory('$root/data_$uid');
   await dir.create(recursive: true);
   return File('${dir.path}/$name.json');
 }

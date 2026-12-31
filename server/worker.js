@@ -27,9 +27,8 @@ export function parseBearer(header) {
 }
 
 const FREE_MODEL = '@cf/google/gemma-4-26b-a4b-it';
-const SYSTEM = 'انت "مساعدي"، مساعد ذكي ومفيد. رد بلغة المستخدم، ولو بيكتب بالمصري رد بالمصري. ' +
-  'ادخل في الإجابة على طول وبوضوح. لو مش متأكد من معلومة قول كده، وما تخترعش. انت مش متصل بالإنترنت في الوضع ده. ' +
-  'ما توعدش بحاجة مش قادر تعملها، زي مكالمة أو مونتاج أو إرسال رسالة.';
+const BASE_SYSTEM = 'أنت "مساعدي"، مساعد ذكي عملي وموثوق. رد بنفس لغة ولهجة المستخدم، ولو بيكتب بالمصري رد بالمصري الطبيعي. ' +
+  'ادخل في الإجابة مباشرة بوضوح وتنظيم من غير مقدمات طويلة ولا حشو. لو مش متأكد من معلومة قول كده وما تخترعش.';
 
 const REMINDER = {
   name: 'set_reminder',
@@ -40,24 +39,56 @@ const reminderProps = (s, i, b) => ({
   puzzle: { type: b, description: 'true بس لو المستخدم طلب بنفسه مسألة حسابية عشان يصحى' },
 });
 const sanitizeNow = (now) => String(now ?? '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 40);
-const rules = (now) => 'معاك أداتين: set_reminder للتذكير والمكالمة، و open_feature تفتح شاشة من التطبيق. ' +
-  'لما المستخدم يطلب يعمل حاجة ليها شاشة افتحها، والسؤال العادي جاوب عليه من غير ما تفتح حاجة. ' +
-  'ما توعدش بمكالمة أو تذكير من غير ما تستخدم الأداة. الوقت دلوقتي: ' + sanitizeNow(now);
+
+export function buildSystemPrompt({ web = false, remind = false, now = '' } = {}) {
+  const parts = [BASE_SYSTEM];
+  if (web) {
+    parts.push('معاك بحث جوجل المباشر: اعتمد على نتايج البحث في الأخبار والمعلومات الحديثة بدقة.');
+  } else {
+    parts.push('أنت غير متصل بالإنترنت المباشر في الوضع ده.');
+  }
+  if (remind && !web) {
+    parts.push(
+      'معاك أداتين: set_reminder للتذكير والمكالمة، و open_feature لفتح شاشة من التطبيق. ' +
+      'لما المستخدم يطلب يعمل حاجة ليها شاشة افتحها بالأداة، والسؤال العادي جاوب عليه من غير ما تفتح حاجة. ' +
+      'ما توعدش بمكالمة أو تذكير من غير ما تستخدم الأداة. الوقت دلوقتي: ' + sanitizeNow(now)
+    );
+  } else if (!web) {
+    parts.push('ما توعدش بحاجة مش قادر تعملها، زي مكالمة أو مونتاج أو إرسال رسالة.');
+  }
+  return parts.join(' ');
+}
+
 const OPEN = {
   name: 'open_feature',
   description: 'يفتح شاشة من التطبيق. montage مونتاج فيديو، video عمل فيديو من وصف، learn تدريب ومذاكرة، ' +
-    'code برمجة وملفات كود، studio استوديو الصوت، tools أدوات، expenses المصاريف، bill تصوير فاتورة، ' +
-    'split تقسيم الحساب، scam فحص رسالة نصب، find فين الحاجة، brief ملخص الصبح، reply رد على رسالة، ' +
-    'see إيه قدامي واقرالي وقراءة الفلوس',
+    'remind التذكيرات والمكالمات، code برمجة وملفات كود، studio استوديو الصوت، tools أدوات، expenses المصاريف، ' +
+    'bill تصوير فاتورة، split تقسيم الحساب، scam فحص رسالة نصب، find فين الحاجة، walk وضع المشي للمكفوفين، ' +
+    'brief ملخص الصبح، reply رد على رسالة، see إيه قدامي واقرالي وقراءة الفلوس',
 };
-export const openProps = (s) => ({ name: { type: s,
-  enum: ['montage', 'video', 'learn', 'code', 'studio', 'tools', 'expenses', 'bill', 'split', 'scam', 'find', 'brief', 'reply', 'see'] } });
+export const openProps = (s) => ({
+  name: {
+    type: s,
+    enum: ['montage', 'video', 'learn', 'remind', 'code', 'studio', 'tools', 'expenses', 'bill', 'split', 'scam', 'find', 'walk', 'brief', 'reply', 'see'],
+  },
+});
 
-/** بنقبل من التطبيق رسائل المستخدم والمساعد بس، والـ system بتاعنا إحنا */
+/** بنقبل من التطبيق رسائل المستخدم والمساعد بس، ونظبط ترتيب الأدوار (user/assistant متبادلة) عشان قالب Gemma 4 ما يرفضهاش */
 export function freeMessages(data) {
   if (!Array.isArray(data.messages)) return null;
-  const list = data.messages.slice(-12)
-    .filter(m => m && ['user', 'assistant'].includes(m.role) && typeof m.content === 'string');
+  const rawList = data.messages.slice(-12)
+    .filter(m => m && ['user', 'assistant'].includes(m.role) && typeof m.content === 'string' && m.content.trim());
+  // حذف أي رسالة assistant في البداية ودمج الرسائل المتتالية من نفس الدور
+  const list = [];
+  for (const m of rawList) {
+    if (list.length === 0 && m.role !== 'user') continue;
+    const prev = list.at(-1);
+    if (prev && prev.role === m.role) {
+      prev.content = `${prev.content}\n${m.content}`;
+    } else {
+      list.push({ role: m.role, content: m.content });
+    }
+  }
   const last = list.at(-1);
   if (!last || last.role !== 'user' || !last.content.trim()) return null;
   if (last.content.length > 12000) return 'long';
@@ -68,6 +99,8 @@ export function freeMessages(data) {
     room -= content.length;
     out.unshift({ role: list[i].role, content });
   }
+  // بعد القص، نضمن إنها لسه بتبدأ بـ user
+  while (out.length > 1 && out[0].role !== 'user') out.shift();
   if (typeof data.image === 'string' && data.image.trim()) {
     const rawImage = data.image.trim();
     const match = /^data:(image\/(?:jpeg|png|webp));base64,(.+)$/i.exec(rawImage);
@@ -79,7 +112,8 @@ export function freeMessages(data) {
       { type: 'image_url', image_url: { url: `data:${mime};base64,${b64Data}` } },
     ];
   }
-  return [{ role: 'system', content: SYSTEM }, ...out];
+  const systemText = buildSystemPrompt({ web: false, remind: data.remind === true, now: data.now });
+  return [{ role: 'system', content: systemText }, ...out];
 }
 
 /** حد لكل مستخدم وحد للكل. العداد في KV تقريبي لو الطلبات جت في نفس اللحظة */
@@ -95,7 +129,6 @@ async function free(data, uid, env) {
   if (total >= Number(env.FREE_GLOBAL || 300)) return no(429, 'الموديل المجاني مشغول النهارده. ضيف مفتاح Gemini من الإعدادات أو ارجع بكرة');
   const extra = {};
   if (data.remind === true) {
-    messages[0] = { role: 'system', content: `${SYSTEM}\n${rules(data.now)}` };
     extra.tools = [{ type: 'function', function: { ...REMINDER,
       parameters: { type: 'object', properties: reminderProps('string', 'integer', 'boolean') } } },
       { type: 'function', function: { ...OPEN,
@@ -126,12 +159,12 @@ async function free(data, uid, env) {
 
 export default {
   async fetch(req, env) {
-    // أي خطأ غير متوقع يرجع برسالة مفهومة بدل 500 فاضي
+    // أي خطأ غير متوقع يرجع برسالة مفهومة للمستخدم بدل تسريب تفاصيل داخلية
     try {
       return await handle(req, env);
     } catch (e) {
       console.error('SERVER', e);
-      return no(500, 'السيرفر فيه مشكلة، راجع npx wrangler tail');
+      return no(500, 'حصلت مشكلة مؤقتة في السيرفر، جرّب تاني بعد شوية');
     }
   }
 };
@@ -153,12 +186,12 @@ async function handle(req, env) {
     const user = look.ok && (await look.json()).users?.[0];
     if (!user || !user.localId || !user.emailVerified) return no(401, 'سجل دخول');
 
-    // 2) مش محظور
+    // 2) مش محظور (نحظر فقط لو banned === true بدل !== false عشان ما نحظرش مستخدمين بالغلط)
     const doc = await fetch(`https://firestore.googleapis.com/v1/projects/${env.PROJECT_ID}/databases/(default)/documents/users/${user.localId}`,
       { headers: { Authorization: `Bearer ${idToken}` } });
     // المستند الغايب (404) معناه مستخدم جديد مش محظور، مش عطل في السيرفر
     if (doc.status !== 404 && !doc.ok) return no(503, `السيرفر مقدرش يقرا حسابك من قاعدة البيانات (${doc.status})`);
-    if (doc.ok && (await doc.json()).fields?.banned?.booleanValue !== false) return no(403, 'الحساب موقوف');
+    if (doc.ok && (await doc.json()).fields?.banned?.booleanValue === true) return no(403, 'الحساب موقوف');
 
     // الموديل المجاني: أي مستخدم مأكد إيميله ومش محظور، من غير اشتراك ولا مفتاح
     if (data.free === true) {
@@ -187,17 +220,19 @@ async function handle(req, env) {
     if (used >= 50) return no(429, 'خلصت طلبات النهارده');
 
     const web = data.web === true;
+    const useRemind = data.remind === true && !web;
     const baseBody = {
       contents: data.contents,
+      systemInstruction: { parts: [{ text: buildSystemPrompt({ web, remind: useRemind, now: data.now }) }] },
       ...(web && { tools: [{ google_search: {} }] }),
-      ...(data.remind === true && !web && {
+      ...(useRemind && {
         tools: [{ functionDeclarations: [{ ...REMINDER,
           parameters: { type: 'OBJECT', properties: reminderProps('STRING', 'INTEGER', 'BOOLEAN') } },
           { ...OPEN, parameters: { type: 'OBJECT', properties: openProps('STRING'), required: ['name'] } }] }],
-        systemInstruction: { parts: [{ text: rules(data.now) }] },
       }),
     };
     const geminiModels = [
+      { id: 'gemini-4-hydrogen', timeoutMs: 15000, lowThinking: true },
       { id: 'gemini-3.8-flash', timeoutMs: 15000, lowThinking: true },
       { id: 'gemini-3.5-flash-lite', timeoutMs: 20000, lowThinking: false },
     ];

@@ -92,13 +92,20 @@ class _ToolsPageState extends State<ToolsPage> {
             ]
           }
         ];
-        try {
-          summary = (await gemini('gemini-3.8-flash', contents)).text;
-        } on Blocked {
-          rethrow;
-        } catch (_) {
-          summary = (await gemini('gemini-3.5-flash-lite', contents)).text;
+        Object? lastErr;
+        String? out;
+        for (final m in const ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite']) {
+          try {
+            out = (await gemini(m, contents)).text;
+            break;
+          } on Blocked {
+            rethrow;
+          } catch (e) {
+            lastErr = e;
+          }
         }
+        if (out == null) throw lastErr ?? 'التلخيص فشل، جرّب تاني';
+        summary = out;
         unsummarized = null;
       });
 

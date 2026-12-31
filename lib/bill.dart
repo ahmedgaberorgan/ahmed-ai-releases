@@ -23,6 +23,7 @@ class _BillPageState extends State<BillPage> {
   bool busy = false, saved = false;
 
   Future<void> run(Future<void> Function() job) async {
+    if (busy) return;
     setState(() => busy = true);
     try {
       await job();
@@ -48,7 +49,8 @@ class _BillPageState extends State<BillPage> {
         var at = DateTime(due.year, due.month, due.day - 1, 10);
         if (at.isBefore(DateTime.now())) at = DateTime(due.year, due.month, due.day, 10);
         if (at.isBefore(DateTime.now())) throw 'ميعاد الدفع عدّى';
-        await schedule(at, 'ميعاد دفع ${bill!['type']}', false);
+        final label = '${bill?['type'] ?? 'فاتورة'}'.trim();
+        await schedule(at, 'ميعاد دفع ${label.isEmpty ? 'فاتورة' : label}', false);
         if (mounted) toast(context, 'هفكرك يوم ${at.day}/${at.month}');
       });
 
@@ -56,6 +58,7 @@ class _BillPageState extends State<BillPage> {
   Widget build(BuildContext context) {
     final amount = num.tryParse('${bill?['amount']}');
     final due = DateTime.tryParse('${bill?['due']}');
+    final billTitle = '${bill?['type'] ?? 'فاتورة'}'.trim();
     return Scaffold(
       appBar: AppBar(title: const Text('صوّر الفاتورة')),
       body: ListView(padding: const EdgeInsets.all(16), children: [
@@ -63,22 +66,34 @@ class _BillPageState extends State<BillPage> {
         TextButton(onPressed: busy ? null : () => read(ImageSource.gallery), child: const Text('من الصور')),
         if (busy) const LinearProgressIndicator(),
         if (bill != null) ...[
-          Text('${bill!['type']}', style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
-          if (amount != null) Text('المبلغ: $amount جنيه'),
-          if (due != null) Text('آخر ميعاد: ${due.day}/${due.month}/${due.year}'),
+          const SizedBox(height: 12),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                Text(billTitle.isEmpty ? 'فاتورة' : billTitle, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+                if (amount != null) Padding(padding: const EdgeInsets.only(top: 6), child: Text('المبلغ: $amount جنيه', style: const TextStyle(fontSize: 16, color: cyan))),
+                if (due != null) Padding(padding: const EdgeInsets.only(top: 4), child: Text('آخر ميعاد: ${due.day}/${due.month}/${due.year}')),
+                const SizedBox(height: 8),
+                Text('${bill!['explain'] ?? ''}'),
+                const SizedBox(height: 8),
+                const Text('راجع المبلغ والتاريخ من الورقة نفسها.', style: TextStyle(fontSize: 12, color: Colors.white60)),
+              ]),
+            ),
+          ),
           const SizedBox(height: 8),
-          Text('${bill!['explain'] ?? ''}'),
-          const Text('راجع المبلغ والتاريخ من الورقة نفسها.', style: TextStyle(fontSize: 12, color: Colors.white60)),
           if (due != null) OutlinedButton(onPressed: busy ? null : () => remind(due), child: const Text('فكرني أدفعها')),
-          if (amount != null && amount > 0)
+          if (amount != null && amount > 0) ...[
+            const SizedBox(height: 8),
             OutlinedButton(
                 onPressed: busy || saved
                     ? null
                     : () => run(() async {
-                          await addExpense(amount, 'فواتير', '${bill!['type']}');
+                          await addExpense(amount, 'فواتير', billTitle.isEmpty ? 'فاتورة' : billTitle);
                           saved = true;
                         }),
                 child: Text(saved ? 'اتسجلت في المصاريف' : 'دفعتها، سجّلها')),
+          ],
         ],
       ]),
     );

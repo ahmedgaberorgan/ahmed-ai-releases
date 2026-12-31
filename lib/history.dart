@@ -21,9 +21,11 @@ class Convo {
 
 /// كل محادثة ملف لوحده
 Future<Directory> _dir() async {
+  final uid = FirebaseAuth.instance.currentUser?.uid;
+  if (uid == null) throw 'سجل دخول الأول';
   final root = (await getApplicationDocumentsDirectory()).path;
   final old = Directory('$root/chats');
-  final d = Directory('$root/chats_${FirebaseAuth.instance.currentUser!.uid}');
+  final d = Directory('$root/chats_$uid');
   // المحادثات القديمة بتتنقل لأول حساب يفتح
   if (await old.exists() && !await d.exists()) await old.rename(d.path);
   return d.create(recursive: true);
@@ -35,6 +37,7 @@ String _safeId(String raw) {
 }
 
 Future<List<Convo>> loadConvos() async {
+  if (FirebaseAuth.instance.currentUser == null) return [];
   final out = <Convo>[];
   await for (final f in (await _dir()).list()) {
     if (f is! File || !f.path.endsWith('.json')) continue;
@@ -54,6 +57,7 @@ Future<void> saveConvo(Convo c) {
   final id = _safeId(c.id);
   final data = jsonEncode({'id': id, 'updated': c.updated.toIso8601String(), 'messages': [for (final m in c.messages) m.toJson()]});
   return _queue = _queue.catchError((_) {}).then((_) async {
+    if (FirebaseAuth.instance.currentUser == null) return;
     final path = '${(await _dir()).path}/$id.json';
     await (await File('$path.tmp').writeAsString(data)).rename(path);
   });
@@ -61,6 +65,7 @@ Future<void> saveConvo(Convo c) {
 
 Future<void> deleteConvo(Convo c) async {
   await _queue.catchError((_) {});
+  if (FirebaseAuth.instance.currentUser == null) return;
   final f = File('${(await _dir()).path}/${_safeId(c.id)}.json');
   if (await f.exists()) await f.delete();
 }

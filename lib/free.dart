@@ -30,6 +30,17 @@ class _ToolBuffer {
 class FreeSseParser {
   String text = '';
   final Map<int, _ToolBuffer> _tools = {};
+  int _nextImplicitIdx = 0;
+
+  bool _isCompleteJsonObject(String s) {
+    final trimmed = s.trim();
+    if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return false;
+    try {
+      return jsonDecode(trimmed) is Map;
+    } catch (_) {
+      return false;
+    }
+  }
 
   /// يعالج سطر SSE واحد ويرجع true لو البث انتهى ([DONE]) أو النص الجديد لو وصل كلام
   ({bool done, String? piece}) addLine(String line) {
@@ -37,7 +48,13 @@ class FreeSseParser {
     final data = line.substring(5).trim();
     if (data.isEmpty) return (done: false, piece: null);
     if (data == '[DONE]') return (done: true, piece: null);
-    final decoded = jsonDecode(data);
+    final dynamic decoded;
+    try {
+      decoded = jsonDecode(data);
+    } on FormatException {
+      // سطر مقطوع أو تالف من البث: نتجاهله بدل ما نوقع الرد كله
+      return (done: false, piece: null);
+    }
     if (decoded is! Map<String, dynamic>) return (done: false, piece: null);
     if (decoded['error'] != null) {
       final err = decoded['error'];
@@ -58,7 +75,20 @@ class FreeSseParser {
       for (var i = 0; i < calls.length; i++) {
         final raw = calls[i];
         if (raw is! Map) continue;
-        final idx = raw['index'] is num ? (raw['index'] as num).toInt() : i;
+        final int idx;
+        if (raw['index'] is num) {
+          idx = (raw['index'] as num).toInt();
+        } else {
+          final existing = _tools[i];
+          if (existing != null && existing.name.isNotEmpty && _isCompleteJsonObject(existing.args)) {
+            while (_tools.containsKey(_nextImplicitIdx)) {
+              _nextImplicitIdx++;
+            }
+            idx = _nextImplicitIdx++;
+          } else {
+            idx = i;
+          }
+        }
         final buf = _tools.putIfAbsent(idx, _ToolBuffer.new);
         final f = raw['function'] is Map ? raw['function'] as Map : raw;
         final n = f['name'];
@@ -68,7 +98,7 @@ class FreeSseParser {
         }
         final a = f['arguments'];
         if (a is String) {
-          buf.args += a;
+          if (a.isNotEmpty) buf.args += a;
         } else if (a is Map || a is List) {
           buf.args = jsonEncode(a);
         }
@@ -110,6 +140,14 @@ Future<String> freeChat(List<Map<String, String>> messages,
   final client = http.Client();
   stop?.attach(client);
   final parser = FreeSseParser();
+  var late = false;
+  // مهلة أول رد فعلي (مش بس اتصال الهيدر): لو السيرفر سكت بعد 200 نقطع ونبدّل بسرعة
+  final deadline = firstWait == null
+      ? null
+      : Timer(firstWait, () {
+          late = true;
+          client.close();
+        });
   try {
     final token = await user.getIdToken().timeout(const Duration(seconds: 15));
     if (stop?.stopped ?? false) return parser.text;
@@ -125,6 +163,7 @@ Future<String> freeChat(List<Map<String, String>> messages,
       });
     final res = await client.send(req).timeout(firstWait ?? const Duration(seconds: 15));
     if (res.statusCode != 200) {
+      deadline?.cancel();
       final body = await res.stream.bytesToString().timeout(const Duration(seconds: 10));
       String? why;
       try {
@@ -139,16 +178,19 @@ Future<String> freeChat(List<Map<String, String>> messages,
         .timeout(const Duration(seconds: 25))
         .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())) {
+      if (line.startsWith('data:')) deadline?.cancel();
       final step = parser.addLine(line);
       if (step.piece != null) onText?.call(parser.text);
       if (step.done) break;
     }
   } catch (_) {
     if (!(stop?.stopped ?? false)) {
+      if (late && parser.text.isEmpty) throw TimeoutException('الموديل المجاني اتأخر');
       if (parser.text.isEmpty) rethrow;
       parser.text += '\n\n(الرد اتقطع)'; // اللي وصل ما يضيعش
     }
   } finally {
+    deadline?.cancel();
     client.close();
   }
   var text = parser.text;

@@ -20,12 +20,14 @@ final Map<String, (String, Widget Function())> _features = {
   'montage': ('المونتاج', () => const ExtraPage(Part.montage)),
   'video': ('فيديو من وصف', () => const ExtraPage(Part.video)),
   'learn': ('التدريب والمذاكرة', () => const ExtraPage(Part.learn)),
+  'remind': ('تذكير ومكالمة', () => const ExtraPage(Part.remind)),
   'code': ('البرمجة', () => const CoderPage()),
   'expenses': ('مصاريفي', () => const ExpensesPage()),
   'bill': ('تصوير الفاتورة', () => const BillPage()),
   'split': ('تقسيم الحساب', () => const SplitPage()),
   'scam': ('كاشف النصب', () => const ScamPage()),
   'find': ('فين الحاجة', () => const LivePage(assist: 'find')),
+  'walk': ('مساعدة المكفوفين للمشي', () => const LivePage(assist: 'walk')),
   'brief': ('ملخص الصبح', () => const BriefPage()),
   'reply': ('الرد بدالك', () => const SharePage()),
   'see': ('إيه قدامي واقرالي', () => const SeePage()),
@@ -34,9 +36,10 @@ final Map<String, (String, Widget Function())> _features = {
 final openTool = {
   'name': 'open_feature',
   'description': 'يفتح شاشة من التطبيق. montage مونتاج فيديو، video عمل فيديو من وصف، learn تدريب ومذاكرة، '
-      'code برمجة وملفات كود، studio استوديو الصوت (شيل المغني أو الموسيقى)، tools أدوات، expenses المصاريف، '
-      'bill تصوير فاتورة، split تقسيم الحساب، scam فحص رسالة نصب، brief ملخص الصبح، reply رد على رسالة، '
-      'see إيه قدامي واقرالي وقراءة الفلوس (للمكفوفين)',
+      'remind شاشة التذكيرات والمكالمات، code برمجة وملفات كود، studio استوديو الصوت (شيل المغني أو الموسيقى)، '
+      'tools أدوات (ملخص الاجتماعات ودبلجة الفيديو)، expenses المصاريف، bill تصوير فاتورة، split تقسيم الحساب، '
+      'scam فحص رسالة نصب، find فين الحاجة (للبحث بالكاميرا)، walk وضع المشي للمكفوفين، brief ملخص الصبح، '
+      'reply رد على رسالة، see إيه قدامي واقرالي وقراءة الفلوس (للمكفوفين)',
   'parameters': {
     'type': 'OBJECT',
     'properties': {
@@ -47,10 +50,11 @@ final openTool = {
 };
 
 String openFeature(Map args) {
-  final feature = _features[args['name']];
+  final rawName = '${args['name'] ?? ''}'.trim().toLowerCase();
+  final feature = _features[rawName];
   final nav = navigator.currentState;
   // الاستوديو والأدوات تبويبات: بنروح لهم بدل ما نفتح نسخة تانية تضيع شغلها لما ترجع
-  final tab = _tabs[args['name']];
+  final tab = _tabs[rawName];
   if (tab != null && nav != null) {
     nav.popUntil((r) => r.isFirst);
     openTab.value = null;

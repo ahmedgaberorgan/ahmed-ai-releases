@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:gpt_markdown/gpt_markdown.dart';
@@ -8,9 +7,8 @@ import 'package:path_provider/path_provider.dart';
 import 'package:record/record.dart';
 import 'ai.dart';
 import 'api.dart';
-import 'premium.dart' show purchaseToken;
 import 'free.dart';
-import 'package:share_plus/share_plus.dart' show SharePlus, ShareParams;
+import 'package:share_plus/share_plus.dart' show SharePlus, ShareParams, XFile;
 import 'settings.dart';
 import 'history.dart';
 import 'live.dart';
@@ -29,7 +27,7 @@ enum Mode {
   chat('اكتب رسالتك', Icons.chat, ''),
   web('ابحث في الويب', Icons.public, ''),
   draw('اوصف الصورة', Icons.brush, ''),
-  summary('الصق النص للتلخيص', Icons.short_text, 'لخّص النص ده في نقط:\n'),
+  summary('الصق النص للتلخيص', Icons.short_text, 'لخّص النص ده في نقط واضحة:\n'),
   translate('الصق النص للترجمة', Icons.translate, 'ترجم للعربي، ولو عربي ترجم للإنجليزي:\n');
 
   const Mode(this.hint, this.icon, this.prefix);
@@ -45,13 +43,16 @@ class ChatPage extends StatefulWidget {
 
 class _ChatPageState extends State<ChatPage> {
   final input = TextEditingController();
+  final drawerSearch = TextEditingController();
   final scroll = ScrollController();
   final recorder = AudioRecorder();
+  final inputFocus = FocusNode();
   Convo convo = Convo.empty();
   List<Convo> convos = [];
   List<Msg> get chat => convo.messages;
   String model = 'auto';
   Mode mode = Mode.chat;
+  Mode _lastAttemptMode = Mode.chat;
   Uint8List? image;
   bool busy = false, recording = false;
   String partial = ''; // الرد وهو بيتكتب
@@ -65,7 +66,13 @@ class _ChatPageState extends State<ChatPage> {
     super.initState();
     loadConvos().then((list) {
       if (mounted) setState(() => convos = list);
-    });
+    }).catchError((_) {});
+    storage.read(key: 'selectedModel').then((saved) {
+      if (!mounted || saved == null || saved.isEmpty) return;
+      if (models.any((m) => m['id'] == saved)) {
+        setState(() => model = saved);
+      }
+    }).catchError((_) {});
   }
 
   /// يحفظ المحادثة ويطلعها أول القايمة
@@ -88,7 +95,7 @@ class _ChatPageState extends State<ChatPage> {
         final why = friendly(e);
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           content: Text(why),
-          duration: const Duration(seconds: 15),
+          duration: const Duration(seconds: 12),
           action: SnackBarAction(label: 'انسخ', onPressed: () => Clipboard.setData(ClipboardData(text: why))),
         ));
       }
@@ -100,7 +107,7 @@ class _ChatPageState extends State<ChatPage> {
   void toEnd() => WidgetsBinding.instance.addPostFrameCallback((_) {
         if (scroll.hasClients) {
           scroll.animateTo(scroll.position.maxScrollExtent,
-              duration: const Duration(milliseconds: 300), curve: Curves.easeOut);
+              duration: const Duration(milliseconds: 280), curve: Curves.easeOut);
         }
       });
 
@@ -108,7 +115,9 @@ class _ChatPageState extends State<ChatPage> {
         final typed = input.text.trim();
         final attached = image;
         if (typed.isEmpty && attached == null) return;
-        final msg = Msg(true, '${mode.prefix}${typed.isEmpty ? 'حلّل الصورة دي' : typed}', image: attached);
+        final usedMode = mode;
+        _lastAttemptMode = usedMode;
+        final msg = Msg(true, '${usedMode.prefix}${typed.isEmpty ? 'حلّل الصورة دي' : typed}', image: attached);
         // رسالتك بتظهر فوراً قبل ما الرد ييجي
         final c = convo; // لو المستخدم فتح محادثة تانية، الرد يروح لمكانه الصح
         setState(() {
@@ -121,7 +130,7 @@ class _ChatPageState extends State<ChatPage> {
         if (c == convo) toEnd();
         await keep(c); // رسالتك تتحفظ حتى لو التطبيق اتقفل وإحنا مستنيين
         try {
-          await answer(c, web: mode == Mode.web, draw: mode == Mode.draw, remind: mode == Mode.chat);
+          await answer(c, web: usedMode == Mode.web, draw: usedMode == Mode.draw, remind: usedMode == Mode.chat);
           // رسم صورة مرة واحدة، وبعدها نرجع للشات العادي
           if (mounted && mode == Mode.draw) setState(() => mode = Mode.chat);
         } catch (e) {
@@ -155,16 +164,18 @@ class _ChatPageState extends State<ChatPage> {
         }
       });
 
-  /// يعيد محاولة آخر رسالة من غير ما يمسحها أو يكررها
+  /// يعيد محاولة آخر رسالة من غير ما يمسحها أو يكررها، بنفس الوضع اللي فشلت فيه
   void retryLast() => run(() async {
         final c = convo;
         if (c.messages.isEmpty || !c.messages.last.user) return;
+        final retryMode = _lastAttemptMode;
         setState(() {
           lastError = null;
           errorConvo = null;
         });
         try {
-          await answer(c, web: mode == Mode.web, draw: mode == Mode.draw, remind: mode == Mode.chat);
+          await answer(c, web: retryMode == Mode.web, draw: retryMode == Mode.draw, remind: retryMode == Mode.chat);
+          if (mounted && mode == Mode.draw) setState(() => mode = Mode.chat);
         } catch (e) {
           if (mounted && '$e' != 'وقفت الرد') {
             setState(() {
@@ -179,14 +190,10 @@ class _ChatPageState extends State<ChatPage> {
 
   Future<void> answer(Convo c, {bool web = false, bool draw = false, bool remind = false}) async {
     final stop = Stopper();
-    final nonStreaming = draw ||
-        model == 'groq' ||
-        model == 'router' ||
-        (purchaseToken != null && (web || model == 'auto' || model == 'gemini-3.8-flash'));
     setState(() {
       replying = c;
-      // الإيقاف شغال بس مع الردود اللي بتيجي حتة حتة
-      stopper = nonStreaming ? null : stop;
+      // الإيقاف شغال مع كل الموديلات (البث والعادي وتوليد الصور)
+      stopper = stop;
       partial = '';
     });
     try {
@@ -217,22 +224,67 @@ class _ChatPageState extends State<ChatPage> {
     }
   }
 
-  /// يعيد آخر رد، ولو فشل الرد القديم بيرجع
+  /// يعيد آخر رد بنفس وضعه (ويب أو شات عادي)، ولو فشل الرد القديم بيرجع
   void regenerate() => run(() async {
         final c = convo;
         if (c.messages.isEmpty) return;
         final old = c.messages.last.user ? null : c.messages.removeLast();
+        final wasWeb = mode == Mode.web || (old?.by?.contains('بحث') ?? false);
         setState(() {});
         try {
-          await answer(c, web: mode == Mode.web, remind: mode == Mode.chat);
+          await answer(c, web: wasWeb, remind: !wasWeb && mode == Mode.chat);
         } catch (_) {
           if (old != null) c.messages.add(old);
           rethrow;
         }
       });
 
+  Future<void> shareImageBytes(Uint8List bytes, {String? caption}) async {
+    try {
+      final mime = detectImageMime(bytes);
+      final ext = mime == 'image/png' ? 'png' : (mime == 'image/webp' ? 'webp' : 'jpg');
+      final dir = await getTemporaryDirectory();
+      final path = '${dir.path}/ai_image_${DateTime.now().millisecondsSinceEpoch}.$ext';
+      await File(path).writeAsBytes(bytes);
+      await SharePlus.instance.share(ShareParams(
+        files: [XFile(path)],
+        text: (caption != null && caption.trim().isNotEmpty) ? caption.trim() : null,
+      ));
+    } catch (e) {
+      if (mounted) toast(context, 'مقدرتش أشارك الصورة: $e');
+    }
+  }
+
+  void viewFullImage(Uint8List bytes, {String? caption}) {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => Scaffold(
+          backgroundColor: Colors.black,
+          appBar: AppBar(
+            backgroundColor: Colors.black,
+            actions: [
+              IconButton(
+                tooltip: 'مشاركة أو حفظ الصورة',
+                icon: const Icon(Icons.share),
+                onPressed: () => shareImageBytes(bytes, caption: caption),
+              ),
+            ],
+          ),
+          body: Center(
+            child: InteractiveViewer(
+              minScale: 0.5,
+              maxScale: 4.0,
+              child: Image.memory(bytes),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Future<void> pick(ImageSource source) => run(() async {
-        final file = await ImagePicker().pickImage(source: source, maxWidth: 1280, imageQuality: 80);
+        final file = await ImagePicker().pickImage(source: source, maxWidth: 1280, imageQuality: 82);
         if (file == null) return;
         final bytes = await file.readAsBytes();
         if (mounted) {
@@ -275,7 +327,7 @@ class _ChatPageState extends State<ChatPage> {
   Future<void> call() async {
     if (busy) return;
     if (recording) {
-      await recorder.stop();
+      await recorder.stop().catchError((_) => null);
       recording = false;
     }
     if (!mounted) return;
@@ -292,6 +344,16 @@ class _ChatPageState extends State<ChatPage> {
 
   void go(Widget page) => Navigator.push(context, MaterialPageRoute(builder: (_) => page));
 
+  void startNewChat() {
+    setState(() {
+      convo = Convo.empty();
+      lastError = null;
+      errorConvo = null;
+      image = null;
+      mode = Mode.chat;
+    });
+  }
+
   void menu() => showModalBottomSheet(
         context: context,
         isScrollControlled: true,
@@ -304,39 +366,65 @@ class _ChatPageState extends State<ChatPage> {
                   action();
                 },
                 child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-                  Orb(size: 48, icon: icon),
-                  const SizedBox(height: 8),
-                  Text(title, textAlign: TextAlign.center, style: const TextStyle(fontSize: 12)),
+                  Orb(size: 46, icon: icon),
+                  const SizedBox(height: 6),
+                  Text(title, textAlign: TextAlign.center, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12)),
                 ]),
               );
           void set(Mode m) => setState(() => mode = m);
+          Widget group(String heading, List<Widget> items) => Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+                    child: Text(heading, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: cyan)),
+                  ),
+                  GridView.count(
+                    shrinkWrap: true,
+                    physics: const NeverScrollableScrollPhysics(),
+                    crossAxisCount: 3,
+                    childAspectRatio: 1.05,
+                    children: items,
+                  ),
+                ],
+              );
           return SafeArea(
-            child: GridView.count(
-              shrinkWrap: true,
-              crossAxisCount: 3,
-              padding: const EdgeInsets.all(12),
-              children: [
-                item(Icons.photo, 'تحليل صورة', () => pick(ImageSource.gallery)),
-                item(Icons.camera_alt, 'الكاميرا', () => pick(ImageSource.camera)),
-                item(Mode.draw.icon, 'توليد صورة', () => set(Mode.draw)),
-                item(Mode.web.icon, 'بحث في الويب', () => set(Mode.web)),
-                item(Mode.summary.icon, 'تلخيص', () => set(Mode.summary)),
-                item(Mode.translate.icon, 'ترجمة', () => set(Mode.translate)),
-                item(Icons.reply_all, 'رد بدالي', () => go(const SharePage())),
-                item(Icons.shield, 'كاشف النصب', () => go(const ScamPage())),
-                item(Icons.accessibility_new, 'مساعدة المكفوفين (مشي)', () => go(const LivePage(assist: 'walk'))),
-                item(Icons.visibility, 'إيه قدامي واقرالي', () => go(const SeePage())),
-                item(Icons.search, 'فين الحاجة؟', () => go(const LivePage(assist: 'find'))),
-                item(Icons.account_balance_wallet, 'مصاريفي', () => go(const ExpensesPage())),
-                item(Icons.receipt_long, 'صوّر فاتورة', () => go(const BillPage())),
-                item(Icons.call_split, 'اقسم الحساب', () => go(const SplitPage())),
-                item(Icons.wb_sunny, 'ملخص الصبح', () => go(const BriefPage())),
-                item(Icons.movie, 'المونتاج', () => go(const ExtraPage(Part.montage))),
-                item(Icons.video_call, 'فيديو من وصف', () => go(const ExtraPage(Part.video))),
-                item(Icons.alarm, 'تذكير ومكالمة', () => go(const ExtraPage(Part.remind))),
-                item(Icons.school, 'تدريب ومذاكرة', () => go(const ExtraPage(Part.learn))),
-                item(Icons.code, 'البرمجة', () => go(const CoderPage())),
-              ],
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(ctx).height * 0.78),
+              child: ListView(
+                shrinkWrap: true,
+                padding: const EdgeInsets.fromLTRB(10, 0, 10, 16),
+                children: [
+                  group('الشات والصور والويب', [
+                    item(Icons.photo, 'تحليل صورة', () => pick(ImageSource.gallery)),
+                    item(Icons.camera_alt, 'الكاميرا', () => pick(ImageSource.camera)),
+                    item(Mode.draw.icon, 'توليد صورة', () => set(Mode.draw)),
+                    item(Mode.web.icon, 'بحث في الويب', () => set(Mode.web)),
+                    item(Mode.summary.icon, 'تلخيص', () => set(Mode.summary)),
+                    item(Mode.translate.icon, 'ترجمة', () => set(Mode.translate)),
+                  ]),
+                  group('المساعدة الذكية والمكفوفين', [
+                    item(Icons.accessibility_new, 'وضع المشي للمكفوفين', () => go(const LivePage(assist: 'walk'))),
+                    item(Icons.visibility, 'إيه قدامي واقرالي', () => go(const SeePage())),
+                    item(Icons.search, 'فين الحاجة؟', () => go(const LivePage(assist: 'find'))),
+                    item(Icons.shield, 'كاشف النصب', () => go(const ScamPage())),
+                    item(Icons.reply_all, 'رد بدالي', () => go(const SharePage())),
+                    item(Icons.wb_sunny, 'ملخص الصبح', () => go(const BriefPage())),
+                  ]),
+                  group('المصاريف والمال', [
+                    item(Icons.account_balance_wallet, 'مصاريفي', () => go(const ExpensesPage())),
+                    item(Icons.receipt_long, 'صوّر فاتورة', () => go(const BillPage())),
+                    item(Icons.call_split, 'اقسم الحساب', () => go(const SplitPage())),
+                  ]),
+                  group('الإبداع والبرمجة والتنظيم', [
+                    item(Icons.code, 'البرمجة', () => go(const CoderPage())),
+                    item(Icons.movie, 'المونتاج', () => go(const ExtraPage(Part.montage))),
+                    item(Icons.video_call, 'فيديو من وصف', () => go(const ExtraPage(Part.video))),
+                    item(Icons.alarm, 'تذكير ومكالمة', () => go(const ExtraPage(Part.remind))),
+                    item(Icons.school, 'تدريب ومذاكرة', () => go(const ExtraPage(Part.learn))),
+                  ]),
+                ],
+              ),
             ),
           );
         },
@@ -344,7 +432,13 @@ class _ChatPageState extends State<ChatPage> {
 
   void open(Convo c) {
     Navigator.pop(context); // اقفل القايمة
-    setState(() => convo = c);
+    setState(() {
+      convo = c;
+      if (errorConvo != c) {
+        lastError = null;
+        errorConvo = null;
+      }
+    });
     toEnd();
   }
 
@@ -353,42 +447,88 @@ class _ChatPageState extends State<ChatPage> {
     return Drawer(
       backgroundColor: surface,
       child: SafeArea(
-        child: Column(children: [
-          Padding(
-            padding: const EdgeInsets.all(12),
-            child: FilledButton.icon(
-              style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)),
-              onPressed: () => open(Convo.empty()),
-              icon: const Icon(Icons.add),
-              label: const Text('محادثة جديدة'),
-            ),
-          ),
-          Expanded(
-            child: ListView(children: [
-              for (final c in convos)
-                ListTile(
-                  selected: c.id == convo.id,
-                  title: Text(c.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-                  subtitle: Text('${c.updated.day}/${c.updated.month}/${c.updated.year}', style: const TextStyle(fontSize: 11)),
-                  onTap: () => open(c),
-                  trailing: IconButton(
-                    tooltip: 'امسح المحادثة',
-                    icon: const Icon(Icons.delete_outline, size: 20),
-                    onPressed: busy ? null : () => confirmDelete(c),
+        child: StatefulBuilder(
+          builder: (_, setDrawer) {
+            final q = drawerSearch.text.trim().toLowerCase();
+            final filtered = q.isEmpty
+                ? convos
+                : convos
+                    .where((c) => c.title.toLowerCase().contains(q) || c.messages.any((m) => m.text.toLowerCase().contains(q)))
+                    .toList();
+            return Column(children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
+                child: FilledButton.icon(
+                  style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)),
+                  onPressed: () {
+                    drawerSearch.clear();
+                    open(Convo.empty());
+                  },
+                  icon: const Icon(Icons.add),
+                  label: const Text('محادثة جديدة'),
+                ),
+              ),
+              if (convos.length > 3)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                  child: TextField(
+                    controller: drawerSearch,
+                    onChanged: (_) => setDrawer(() {}),
+                    decoration: InputDecoration(
+                      hintText: 'دوّر في محادثاتك...',
+                      prefixIcon: const Icon(Icons.search, size: 20),
+                      suffixIcon: q.isEmpty
+                          ? null
+                          : IconButton(
+                              icon: const Icon(Icons.close, size: 18),
+                              onPressed: () {
+                                drawerSearch.clear();
+                                setDrawer(() {});
+                              },
+                            ),
+                      isDense: true,
+                      contentPadding: const EdgeInsets.symmetric(vertical: 10, horizontal: 12),
+                    ),
                   ),
                 ),
-            ]),
-          ),
-          const Divider(height: 1),
-          ListTile(
-            leading: const Icon(Icons.settings),
-            title: const Text('الإعدادات'),
-            onTap: () {
-              Navigator.pop(context);
-              editKeys(this.context);
-            },
-          ),
-        ]),
+              Expanded(
+                child: filtered.isEmpty
+                    ? Center(
+                        child: Text(q.isEmpty ? 'لسه مفيش محادثات محفوظة' : 'مفيش نتايج للبحث',
+                            style: const TextStyle(color: Colors.white54)))
+                    : ListView.builder(
+                        itemCount: filtered.length,
+                        itemBuilder: (_, i) {
+                          final c = filtered[i];
+                          return ListTile(
+                            selected: c.id == convo.id,
+                            selectedTileColor: violet.withValues(alpha: 0.14),
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                            title: Text(c.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                            subtitle: Text('${c.updated.day}/${c.updated.month}/${c.updated.year} · ${c.messages.length} رسالة',
+                                style: const TextStyle(fontSize: 11, color: Colors.white54)),
+                            onTap: () => open(c),
+                            trailing: IconButton(
+                              tooltip: 'امسح المحادثة',
+                              icon: const Icon(Icons.delete_outline, size: 20),
+                              onPressed: busy ? null : () => confirmDelete(c),
+                            ),
+                          );
+                        },
+                      ),
+              ),
+              const Divider(height: 1),
+              ListTile(
+                leading: const Icon(Icons.settings),
+                title: const Text('الإعدادات'),
+                onTap: () {
+                  Navigator.pop(context);
+                  editKeys(this.context);
+                },
+              ),
+            ]);
+          },
+        ),
       ),
     );
   }
@@ -416,16 +556,32 @@ class _ChatPageState extends State<ChatPage> {
 
   Widget modelPicker() => PopupMenuButton<String>(
         initialValue: model,
-        onSelected: (v) => setState(() => model = v),
-        itemBuilder: (_) => [for (final m in models) PopupMenuItem(value: m['id'], child: Text(m['label']))],
+        onSelected: (v) {
+          setState(() => model = v);
+          storage.write(key: 'selectedModel', value: v).catchError((_) {});
+        },
+        itemBuilder: (_) => [
+          for (final m in models)
+            PopupMenuItem(
+              value: m['id'] as String,
+              child: Row(children: [
+                Icon(m['id'] == model ? Icons.check_circle : Icons.circle_outlined,
+                    size: 18, color: m['id'] == model ? cyan : Colors.white38),
+                const SizedBox(width: 10),
+                Flexible(child: Text(m['label'] as String)),
+              ]),
+            ),
+        ],
         child: Row(mainAxisSize: MainAxisSize.min, children: [
           Flexible(
-            child: Text(models.firstWhere((m) => m['id'] == model, orElse: () => models.first)['label'],
-                overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 16)),
+            child: Text(models.firstWhere((m) => m['id'] == model, orElse: () => models.first)['label'] as String,
+                overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
           ),
           const Icon(Icons.expand_more),
         ]),
       );
+
+  TextDirection _dirOf(String text) => RegExp(r'[\u0600-\u06FF]').hasMatch(text) ? TextDirection.rtl : TextDirection.ltr;
 
   Widget bubble(Msg m, {bool live = false}) {
     final body = Container(
@@ -445,31 +601,59 @@ class _ChatPageState extends State<ChatPage> {
         if (m.image != null)
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
-            child: ClipRRect(borderRadius: BorderRadius.circular(12), child: Image.memory(m.image!, height: 220)),
+            child: GestureDetector(
+              onTap: () => viewFullImage(m.image!, caption: m.text),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(12),
+                child: Image.memory(
+                  m.image!,
+                  height: 220,
+                  errorBuilder: (_, __, ___) => const ListTile(
+                    leading: Icon(Icons.broken_image),
+                    title: Text('مقدرتش أعرض الصورة'),
+                  ),
+                ),
+              ),
+            ),
           ),
-        if (m.text.isNotEmpty) m.user ? Text(m.text) : SelectionArea(
-              child: GptMarkdown(m.text,
-                  textDirection: RegExp(r'[\u0600-\u06FF]').hasMatch(m.text) ? TextDirection.rtl : TextDirection.ltr)),
+        if (m.text.isNotEmpty)
+          m.user
+              ? SelectableText(m.text, textDirection: _dirOf(m.text))
+              : SelectionArea(child: GptMarkdown(m.text, textDirection: _dirOf(m.text))),
         if (!m.user && !live)
-          Row(mainAxisSize: MainAxisSize.min, children: [
-            if (m.by != null) Text(m.by!, style: const TextStyle(fontSize: 11, color: Colors.white38)),
-            IconButton(
-              tooltip: 'نسخ',
-              visualDensity: VisualDensity.compact,
-              iconSize: 16,
-              icon: const Icon(Icons.copy),
-              onPressed: () {
-                Clipboard.setData(ClipboardData(text: m.text));
-                toast(context, 'اتنسخ');
-              },
-            ),
-            IconButton(
-              tooltip: 'مشاركة',
-              visualDensity: VisualDensity.compact,
-              iconSize: 16,
-              icon: const Icon(Icons.share),
-              onPressed: m.text.isEmpty ? null : () => SharePlus.instance.share(ShareParams(text: m.text)),
-            ),
+          Wrap(crossAxisAlignment: WrapCrossAlignment.center, spacing: 2, children: [
+            if (m.by != null)
+              Padding(
+                padding: const EdgeInsetsDirectional.only(end: 6),
+                child: Text(m.by!, style: const TextStyle(fontSize: 11, color: Colors.white38)),
+              ),
+            if (m.text.isNotEmpty)
+              IconButton(
+                tooltip: 'نسخ',
+                visualDensity: VisualDensity.compact,
+                iconSize: 16,
+                icon: const Icon(Icons.copy),
+                onPressed: () {
+                  Clipboard.setData(ClipboardData(text: m.text));
+                  toast(context, 'اتنسخ');
+                },
+              ),
+            if (m.image != null)
+              IconButton(
+                tooltip: 'مشاركة الصورة',
+                visualDensity: VisualDensity.compact,
+                iconSize: 16,
+                icon: const Icon(Icons.ios_share),
+                onPressed: () => shareImageBytes(m.image!, caption: m.text),
+              )
+            else if (m.text.isNotEmpty)
+              IconButton(
+                tooltip: 'مشاركة',
+                visualDensity: VisualDensity.compact,
+                iconSize: 16,
+                icon: const Icon(Icons.share),
+                onPressed: () => SharePlus.instance.share(ShareParams(text: m.text)),
+              ),
             if (chat.length > 1 &&
                 identical(m, chat.last) &&
                 chat[chat.length - 2].user &&
@@ -535,8 +719,6 @@ class _ChatPageState extends State<ChatPage> {
     ]);
   }
 
-  final inputFocus = FocusNode();
-
   /// المسافة اللي الكيبورد مغطيها من الشات، بس والمؤشر في خانة الرسالة.
   /// بنطرح ارتفاع الشريط اللي تحت (80 + حافة الموبايل) لأن الشات أصلاً فوقه.
   double keyboardGap(BuildContext context) {
@@ -553,6 +735,7 @@ class _ChatPageState extends State<ChatPage> {
     inputFocus.dispose();
     recorder.dispose();
     input.dispose();
+    drawerSearch.dispose();
     scroll.dispose();
     super.dispose();
   }
@@ -565,7 +748,7 @@ class _ChatPageState extends State<ChatPage> {
       appBar: AppBar(
         title: modelPicker(),
         actions: [
-          IconButton(tooltip: 'محادثة جديدة', onPressed: () => setState(() => convo = Convo.empty()), icon: const Icon(Icons.add_comment_outlined)),
+          IconButton(tooltip: 'محادثة جديدة', onPressed: startNewChat, icon: const Icon(Icons.add_comment_outlined)),
         ],
       ),
       body: Column(children: [
@@ -579,7 +762,14 @@ class _ChatPageState extends State<ChatPage> {
                   else if (busy && replying == convo)
                     const Align(
                       alignment: AlignmentDirectional.centerEnd,
-                      child: Padding(padding: EdgeInsets.all(8), child: SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2))),
+                      child: Padding(
+                        padding: EdgeInsets.all(8),
+                        child: Row(mainAxisSize: MainAxisSize.min, children: [
+                          SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)),
+                          SizedBox(width: 8),
+                          Text('بيفكّر...', style: TextStyle(fontSize: 12, color: Colors.white54)),
+                        ]),
+                      ),
                     ),
                   if (lastError != null && errorConvo == convo)
                     Card(
@@ -628,7 +818,11 @@ class _ChatPageState extends State<ChatPage> {
           child: Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
             Expanded(
               child: Container(
-                decoration: BoxDecoration(color: surface, borderRadius: BorderRadius.circular(28)),
+                decoration: BoxDecoration(
+                  color: surface,
+                  borderRadius: BorderRadius.circular(28),
+                  border: Border.all(color: Colors.white10),
+                ),
                 child: Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
                   IconButton(tooltip: 'الأدوات والمرفقات', onPressed: busy ? null : menu, icon: const Icon(Icons.add_circle_outline)),
                   Expanded(
@@ -637,7 +831,13 @@ class _ChatPageState extends State<ChatPage> {
                       focusNode: inputFocus,
                       minLines: 1,
                       maxLines: 4,
-                      decoration: InputDecoration(border: InputBorder.none, hintText: recording ? 'بسجل...' : mode.hint),
+                      decoration: InputDecoration(
+                        filled: false,
+                        border: InputBorder.none,
+                        enabledBorder: InputBorder.none,
+                        focusedBorder: InputBorder.none,
+                        hintText: recording ? 'بسجل...' : mode.hint,
+                      ),
                     ),
                   ),
                   IconButton(
@@ -669,7 +869,7 @@ class _ChatPageState extends State<ChatPage> {
                           ? () => stopper?.stop()
                           : writing
                               ? (busy || recording ? null : send)
-                              : call,
+                              : (busy ? null : call),
                     ),
                   ),
                 );

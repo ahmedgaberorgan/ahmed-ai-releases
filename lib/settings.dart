@@ -75,15 +75,28 @@ class LookPage extends StatelessWidget {
         appBar: AppBar(title: const Text('المظهر')),
         body: ValueListenableBuilder(
           valueListenable: fontScale,
-          builder: (_, scale, __) => ListView(children: [
+          builder: (_, scale, __) => ListView(padding: const EdgeInsets.all(12), children: [
+            const Card(
+              child: Padding(
+                padding: EdgeInsets.all(16),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text('معاينة حجم الخط', style: TextStyle(fontSize: 12, color: cyan, fontWeight: FontWeight.bold)),
+                  SizedBox(height: 6),
+                  Text('أهلاً بيك في مساعدي! ده شكل الخط اللي هيظهر في الشات والأدوات.'),
+                ]),
+              ),
+            ),
+            const SizedBox(height: 8),
             for (final e in const {'خط صغير': 0.9, 'خط عادي': 1.0, 'خط كبير': 1.2, 'خط كبير جداً': 1.4}.entries)
-              ListTile(
-                title: Text(e.key),
-                trailing: scale == e.value ? const Icon(Icons.check, color: cyan) : null,
-                onTap: () {
-                  fontScale.value = e.value;
-                  storage.write(key: 'fontScale', value: '${e.value}').catchError((_) {});
-                },
+              Card(
+                child: ListTile(
+                  title: Text(e.key),
+                  trailing: scale == e.value ? const Icon(Icons.check, color: cyan) : null,
+                  onTap: () {
+                    fontScale.value = e.value;
+                    storage.write(key: 'fontScale', value: '${e.value}').catchError((_) {});
+                  },
+                ),
               ),
           ]),
         ),

@@ -32,6 +32,7 @@ class _BootState extends State<Boot> {
   String now = 'بنبدأ...';
   final errors = <String>[];
   bool done = false;
+  bool _listeningKey = false;
 
   @override
   void initState() {
@@ -39,8 +40,18 @@ class _BootState extends State<Boot> {
     start();
   }
 
+  void _onKeyChanged() {
+    if (!hasKey.value && serverUrl.isEmpty) navigator.currentState?.popUntil((r) => r.isFirst);
+  }
+
+  @override
+  void dispose() {
+    if (_listeningKey) hasKey.removeListener(_onKeyChanged);
+    super.dispose();
+  }
+
   Future<bool> step(String name, Future<void> Function() job) async {
-    setState(() => now = name);
+    if (mounted) setState(() => now = name);
     try {
       await job().timeout(const Duration(seconds: 10));
       return true;
@@ -61,7 +72,7 @@ class _BootState extends State<Boot> {
         await Firebase.initializeApp(); // أندرويد شغّله بالفعل، بنستخدم الموجود
       }
     })) {
-      setState(() => now = 'التشغيل وقف');
+      if (mounted) setState(() => now = 'التشغيل وقف');
       return;
     }
     // الباقي لو فشل التطبيق يفتح عادي
@@ -73,9 +84,10 @@ class _BootState extends State<Boot> {
       initBilling();
       watchAdmin();
     });
-    hasKey.addListener(() {
-      if (!hasKey.value && serverUrl.isEmpty) navigator.currentState?.popUntil((r) => r.isFirst);
-    });
+    if (!_listeningKey) {
+      hasKey.addListener(_onKeyChanged);
+      _listeningKey = true;
+    }
     askForService = (name) async {
       final context = navigator.currentContext;
       if (context != null) await openKeySetup(context, name);
@@ -86,6 +98,7 @@ class _BootState extends State<Boot> {
     askForKey = () async {
       await navigator.currentState?.push(MaterialPageRoute(builder: (_) => const Onboarding(asPage: true)));
     };
+    if (!mounted) return;
     setState(() => done = true);
     WidgetsBinding.instance.addPostFrameCallback((_) => step2());
   }
@@ -101,22 +114,33 @@ class _BootState extends State<Boot> {
   @override
   Widget build(BuildContext context) {
     if (!done) {
+      final failed = now == 'التشغيل وقف';
       return MaterialApp(
         debugShowCheckedModeBanner: false,
-        home: Scaffold(
-          body: Center(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.all(16),
-              child: Column(children: [
-                SelectableText([now, ...errors].join('\n\n'), textAlign: TextAlign.center),
-                if (now == 'التشغيل وقف')
-                  FilledButton(
-                      onPressed: () {
-                        errors.clear();
-                        start();
-                      },
-                      child: const Text('حاول تاني')),
-              ]),
+        theme: appTheme,
+        home: Directionality(
+          textDirection: TextDirection.rtl,
+          child: Scaffold(
+            body: Center(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.all(24),
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  const Orb(size: 84, glow: true),
+                  const SizedBox(height: 20),
+                  if (!failed) const SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2.5)),
+                  const SizedBox(height: 16),
+                  SelectableText([now, ...errors].join('\n\n'), textAlign: TextAlign.center),
+                  if (failed) ...[
+                    const SizedBox(height: 16),
+                    FilledButton(
+                        onPressed: () {
+                          errors.clear();
+                          start();
+                        },
+                        child: const Text('حاول تاني')),
+                  ],
+                ]),
+              ),
             ),
           ),
         ),
@@ -182,10 +206,6 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     if (state == AppLifecycleState.resumed) checkShared();
   }
 
-  // بيجبر الشاشة تحسب مكانها تاني لما الكيبورد يفتح أو يقفل
-  @override
-  void didChangeMetrics() => setState(() {});
-
   Future<void> checkShared() async {
     final shared = await takeShared();
     if (shared == null || !mounted) return;
@@ -213,8 +233,8 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
           destinations: const [
             NavigationDestination(icon: Icon(Icons.forum_outlined), selectedIcon: Icon(Icons.forum), label: 'الشات'),
             NavigationDestination(icon: Icon(Icons.graphic_eq), label: 'استوديو الصوت'),
-            NavigationDestination(icon: Icon(Icons.construction), label: 'أدوات'),
-            NavigationDestination(icon: Icon(Icons.person), label: 'حسابي'),
+            NavigationDestination(icon: Icon(Icons.construction_outlined), selectedIcon: Icon(Icons.construction), label: 'أدوات'),
+            NavigationDestination(icon: Icon(Icons.person_outline), selectedIcon: Icon(Icons.person), label: 'حسابي'),
           ],
         ),
       );

@@ -20,12 +20,13 @@ Future<void> addExpense(num amount, String category, String note) => updateList(
 List<Map<String, dynamic>> thisMonth(List<Map<String, dynamic>> all) {
   final now = DateTime.now();
   return all.where((e) {
-    final at = DateTime.parse(e['at']);
-    return at.year == now.year && at.month == now.month;
+    final at = DateTime.tryParse('${e['at'] ?? ''}');
+    return at != null && at.year == now.year && at.month == now.month;
   }).toList();
 }
 
-double total(List<Map<String, dynamic>> list) => list.fold(0.0, (sum, e) => sum + (e['amount'] as num));
+double total(List<Map<String, dynamic>> list) =>
+    list.fold(0.0, (sum, e) => sum + (num.tryParse('${e['amount']}')?.toDouble() ?? 0.0));
 
 const _prompt = 'استخرج المصاريف من كلام المستخدم (بالمصري). الشكل: '
     '{"items": [{"amount": رقم, "category": "أكل أو مواصلات أو فواتير أو تسوق أو صحة أو تانية", "note": "وصف قصير"}]}. '
@@ -75,8 +76,9 @@ class _ExpensesPageState extends State<ExpensesPage> {
   Future<void> save(Map<String, dynamic> reply) async {
     var added = 0;
     for (final item in reply['items'] is List ? reply['items'] as List : const []) {
+      if (item is! Map) continue;
       final amount = num.tryParse('${item['amount']}');
-      if (amount == null || amount <= 0) continue;
+      if (amount == null || !amount.isFinite || amount <= 0) continue;
       await addExpense(amount, '${item['category'] ?? 'تانية'}', '${item['note'] ?? ''}');
       added++;
     }
@@ -101,7 +103,11 @@ class _ExpensesPageState extends State<ExpensesPage> {
         final path = await recorder.stop();
         recording = false;
         if (path == null) return;
-        await save(await askJson('$_prompt\nالكلام في التسجيل ده.', data: await File(path).readAsBytes(), mime: 'audio/wav'));
+        try {
+          await save(await askJson('$_prompt\nالكلام في التسجيل ده.', data: await File(path).readAsBytes(), mime: 'audio/wav'));
+        } finally {
+          File(path).delete().catchError((_) => File(path));
+        }
       });
 
   Future<void> remove(String id) => run(() async {
@@ -115,7 +121,8 @@ class _ExpensesPageState extends State<ExpensesPage> {
     final sum = total(month);
     final byCategory = <String, double>{};
     for (final e in month) {
-      byCategory['${e['category']}'] = (byCategory['${e['category']}'] ?? 0.0) + (e['amount'] as num);
+      final amount = num.tryParse('${e['amount']}')?.toDouble() ?? 0.0;
+      byCategory['${e['category'] ?? 'تانية'}'] = (byCategory['${e['category'] ?? 'تانية'}'] ?? 0.0) + amount;
     }
     return Scaffold(
       appBar: AppBar(title: const Text('مصاريفي')),

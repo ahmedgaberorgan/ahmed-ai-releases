@@ -67,7 +67,7 @@ Future<void> logOut() async {
   }
 
   await attempt(forgetGeminiKey); // عشان اللي يدخل بعدك ما يستخدمش مفتاحك أو صوتك
-  for (final k in ['Groq', 'OpenRouter', 'ElevenLabs', 'voiceId']) {
+  for (final k in ['Groq', 'OpenRouter', 'ElevenLabs', 'voiceId', 'selectedModel']) {
     await attempt(() => storage.delete(key: k));
   }
   purchaseToken = null;
@@ -407,18 +407,68 @@ class _AccountPageState extends State<AccountPage> {
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(title: const Text('حسابي')),
-        body: ListView(padding: const EdgeInsets.all(16), children: [
-          TextField(controller: report, maxLength: 500, maxLines: 3, decoration: const InputDecoration(labelText: 'بلّغ عن رد أو محتوى غير لائق')),
-          FilledButton(onPressed: sending ? null : send, child: Text(sending ? 'بيتبعت...' : 'إرسال البلاغ')),
-          TextButton(onPressed: deleting ? null : logOut, child: const Text('تسجيل خروج')),
-          TextButton(onPressed: deleting ? null : deleteAccount, child: Text(deleting ? 'بيتمسح...' : 'مسح حسابي')),
-          FutureBuilder(
-            future: isAdmin,
-            builder: (context, a) => a.data != true
-                ? const SizedBox()
-                : Column(children: [
+  Widget build(BuildContext context) {
+    final user = FirebaseAuth.instance.currentUser;
+    return Scaffold(
+      appBar: AppBar(title: const Text('حسابي')),
+      body: ListView(padding: const EdgeInsets.all(16), children: [
+        if (user != null)
+          Card(
+            margin: const EdgeInsets.only(bottom: 16),
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Row(children: [
+                const Orb(size: 52, icon: Icons.person),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text(
+                      (user.displayName?.trim().isNotEmpty ?? false) ? user.displayName! : 'مستخدم مساعدي',
+                      style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    if (user.email != null)
+                      Text(user.email!, style: const TextStyle(fontSize: 13, color: Colors.white70), overflow: TextOverflow.ellipsis),
+                    const SizedBox(height: 6),
+                    ValueListenableBuilder<bool>(
+                      valueListenable: premium,
+                      builder: (_, isPro, __) => Wrap(spacing: 8, children: [
+                        Chip(
+                          visualDensity: VisualDensity.compact,
+                          avatar: Icon(isPro ? Icons.workspace_premium : Icons.auto_awesome, size: 16, color: cyan),
+                          label: Text(isPro ? 'نسخة مميزة' : 'نسخة مجانية', style: const TextStyle(fontSize: 12)),
+                        ),
+                        ValueListenableBuilder<bool>(
+                          valueListenable: hasKey,
+                          builder: (_, linked, __) => Chip(
+                            visualDensity: VisualDensity.compact,
+                            avatar: Icon(linked ? Icons.key : Icons.cloud_outlined, size: 16, color: linked ? Colors.greenAccent : Colors.white54),
+                            label: Text(linked ? 'مفتاح Gemini مربوط' : 'وضع السيرفر المجاني', style: const TextStyle(fontSize: 12)),
+                          ),
+                        ),
+                      ]),
+                    ),
+                  ]),
+                ),
+              ]),
+            ),
+          ),
+        TextField(controller: report, maxLength: 500, maxLines: 3, decoration: const InputDecoration(labelText: 'بلّغ عن رد أو محتوى غير لائق')),
+        const SizedBox(height: 8),
+        FilledButton(onPressed: sending ? null : send, child: Text(sending ? 'بيتبعت...' : 'إرسال البلاغ')),
+        const SizedBox(height: 8),
+        Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
+          TextButton.icon(onPressed: deleting ? null : logOut, icon: const Icon(Icons.logout), label: const Text('تسجيل خروج')),
+          TextButton.icon(
+              onPressed: deleting ? null : deleteAccount,
+              icon: const Icon(Icons.delete_forever, color: Colors.redAccent),
+              label: Text(deleting ? 'بيتمسح...' : 'مسح حسابي', style: const TextStyle(color: Colors.redAccent))),
+        ]),
+        FutureBuilder(
+          future: isAdmin,
+          builder: (context, a) => a.data != true
+              ? const SizedBox()
+              : Column(children: [
                     const Text('المستخدمين'),
                     StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
                       stream: _db.collection('users').orderBy('flags', descending: true).limit(100).snapshots(),
@@ -454,4 +504,5 @@ class _AccountPageState extends State<AccountPage> {
           ),
         ]),
       );
+  }
 }

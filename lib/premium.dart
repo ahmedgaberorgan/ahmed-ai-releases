@@ -31,16 +31,19 @@ void initBilling() {
 }
 
 Future<void> subscribe() async {
+  final uid = FirebaseAuth.instance.currentUser?.uid;
+  if (uid == null) throw 'سجل دخول الأول';
   final store = InAppPurchase.instance;
   if (!await store.isAvailable()) throw 'المتجر مش متاح';
   final found = await store.queryProductDetails({productId});
   if (found.productDetails.isEmpty) throw 'الاشتراك لسه مش متسجل في Google Play';
   await store.buyNonConsumable(purchaseParam: PurchaseParam(
-      productDetails: found.productDetails.first, applicationUserName: FirebaseAuth.instance.currentUser!.uid));
+      productDetails: found.productDetails.first, applicationUserName: uid));
 }
 
 /// فيديو من وصف مكتوب بس (من غير صور أشخاص)
 Future<String> makeVideo(String prompt) async {
+  if (prompt.trim().isEmpty) throw 'اكتب وصف الفيديو الأول';
   final headers = {'x-goog-api-key': await keyOf('Gemini'), 'Content-Type': 'application/json'};
   final start = await http
       .post(Uri.parse('$geminiBase/models/veo-3.1-generate-preview:predictLongRunning'),

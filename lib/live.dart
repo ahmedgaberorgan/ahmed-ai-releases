@@ -37,8 +37,8 @@ const _briefs = {
       'لما تشوف الحاجة قول مكانها بالنسبة له وقرّبه خطوة خطوة. ما تخمنش.',
 };
 
-// لو الأول مش متاح لحسابك بنجرب التاني
-const liveModels = ['gemini-3.8-live', 'gemini-4-live'];
+// الأحدث والأكثر استقراراً أولاً (gemini-live-1)، مع بدائل تلقائية لو مش متاح لحسابك
+const liveModels = ['gemini-live-1', 'gemini-4-live', 'gemini-3.8-live'];
 const chunk = 2400; // عُشر ثانية على 24kHz
 
 const personas = {
@@ -69,7 +69,7 @@ class _LivePageState extends State<LivePage> {
   String status = 'بيتصل...', you = '', ai = '';
   bool ready = false, idle = true, muted = false, headphones = false, turnOpen = false, skip = false, closed = false;
   bool connecting = false, awaitingCheck = false, _torchOn = false;
-  double level = 0;
+  final _level = ValueNotifier<double>(0);
   CameraController? camera;
   Timer? frames;
   bool shooting = false, togglingCamera = false;
@@ -320,7 +320,7 @@ class _LivePageState extends State<LivePage> {
 
   /// الخط قطع لوحده بعد مكالمة شغالة: نرجع نتصل من غير ما المستخدم يعمل حاجة
   Future<void> reconnect() async {
-    await recorder.stop();
+    await recorder.stop().catchError((_) => null);
     if (closed) return;
     await start();
     // لو مكان المكالمة القديم اترفض، نبدأ من جديد
@@ -373,7 +373,14 @@ class _LivePageState extends State<LivePage> {
     socket.listen(
       (data) {
         if (mine != session || closed) return;
-        final m = jsonDecode(data is String ? data : utf8.decode(data as List<int>)) as Map;
+        final dynamic decoded;
+        try {
+          decoded = jsonDecode(data is String ? data : utf8.decode(data as List<int>, allowMalformed: true));
+        } catch (_) {
+          return;
+        }
+        if (decoded is! Map) return;
+        final m = decoded;
         if (m.containsKey('setupComplete')) {
           ws = socket;
           _connected = DateTime.now();
@@ -390,8 +397,8 @@ class _LivePageState extends State<LivePage> {
         final update_ = m['sessionResumptionUpdate'];
         if (update_?['resumable'] == true) _resume = update_['newHandle'] as String?;
         final c = m['serverContent'];
-        if (c != null) onContent(c);
-        if (m['toolCall'] != null) onTool(m['toolCall']);
+        if (c is Map) onContent(c);
+        if (m['toolCall'] is Map) onTool(m['toolCall'] as Map);
       },
       onError: (_) {},
       onDone: () {
@@ -405,6 +412,7 @@ class _LivePageState extends State<LivePage> {
           queue.clear();
           idle = true;
           turnOpen = skip = false;
+          _level.value = 0;
           // مكالمة كانت شغالة أكتر من 20 ثانية تستاهل إعادة اتصال؛ الأقصر غالباً حصة أو مفتاح
           if (assist == null && DateTime.now().difference(_connected).inSeconds > 20) {
             update(() => status = 'الخط قطع، بنرجع نتصل...');
@@ -413,12 +421,17 @@ class _LivePageState extends State<LivePage> {
             // المكالمة قطعت: لازم الشاشة والكاميرا يقفلوا
             stopScreen();
             if (assist == null) stopCamera();
-            recorder.stop();
+            recorder.stop().catchError((_) => null);
             update(() => status = 'المكالمة انتهت. دوس على الدايرة تتصل تاني');
           }
         }
       },
     );
+    final sysText = [
+      personas[persona]!,
+      if (liveExtra.trim().isNotEmpty) liveExtra.trim(),
+      'الوقت دلوقتي: ${DateTime.now()}',
+    ].join('\n');
     socket.add(jsonEncode({
       'setup': {
         'model': 'models/$model',
@@ -427,12 +440,12 @@ class _LivePageState extends State<LivePage> {
         },
         'systemInstruction': {
           'parts': [
-            {'text': '${personas[persona]}\n$liveExtra\nالوقت دلوقتي: ${DateTime.now()}'}
+            {'text': sysText}
           ]
         },
         'contextWindowCompression': {'slidingWindow': {}},
         'sessionResumption': {if (_resume != null) 'handle': _resume},
-        if (model == 'gemini-3.8-live')
+        if (model == 'gemini-live-1' || model == 'gemini-3.8-live')
           'realtimeInputConfig': {
             'automaticActivityDetection': {'silenceDurationMs': 500}
           },
@@ -486,7 +499,7 @@ class _LivePageState extends State<LivePage> {
         final s = data.getInt16(i, Endian.little) / 32768;
         sum += s * s;
       }
-      if (!blocked) update(() => level = min(1.0, sqrt(sum / max(1, bytes.length ~/ 2)) * 6));
+      if (!blocked && !closed) _level.value = min(1.0, sqrt(sum / max(1, bytes.length ~/ 2)) * 6);
       _safeSend({
         'realtimeInput': {
           'audio': {'mimeType': 'audio/pcm;rate=16000', 'data': base64Encode(blocked ? Uint8List(bytes.length) : bytes)}
@@ -805,10 +818,11 @@ class _LivePageState extends State<LivePage> {
     awaitingCheck = false;
     await mic?.cancel();
     mic = null;
-    await recorder.stop();
+    await recorder.stop().catchError((_) => null);
     queue.clear();
     idle = true;
     turnOpen = skip = false;
+    _level.value = 0;
     final s = ws;
     ws = null;
     await s?.close();
@@ -857,6 +871,7 @@ class _LivePageState extends State<LivePage> {
     final s = ws;
     ws = null;
     s?.close();
+    _level.dispose();
     recorder.dispose();
     FlutterPcmSound.release();
     super.dispose();
@@ -919,9 +934,13 @@ class _LivePageState extends State<LivePage> {
                 child: Semantics(
                   button: true,
                   label: orbLabel,
-                  child: AnimatedScale(
-                    duration: const Duration(milliseconds: 120),
-                    scale: !idle ? 1.15 : (ready ? 1 + level * .35 : .9),
+                  child: ValueListenableBuilder<double>(
+                    valueListenable: _level,
+                    builder: (_, lvl, child) => AnimatedScale(
+                      duration: const Duration(milliseconds: 120),
+                      scale: !idle ? 1.15 : (ready ? 1 + lvl * .35 : .9),
+                      child: child,
+                    ),
                     child: Orb(
                       size: camera == null ? 170 : 100,
                       icon: !idle ? Icons.graphic_eq : Icons.mic,

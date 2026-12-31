@@ -54,12 +54,16 @@ void openCall(int? id, String? payload) {
 }
 
 Future<void> schedule(DateTime at, String text, bool call, {bool puzzle = false}) async {
-  final android = _notes.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()!;
-  await android.requestNotificationsPermission();
-  await android.requestExactAlarmsPermission();
-  if (call) await android.requestFullScreenIntentPermission();
+  final android = _notes.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
+  if (android != null) {
+    await android.requestNotificationsPermission();
+    await android.requestExactAlarmsPermission();
+    if (call) await android.requestFullScreenIntentPermission();
+  }
+  var notifId = (at.millisecondsSinceEpoch ~/ 1000) & 0x7fffffff;
+  if (notifId <= briefId) notifId = briefId + 1;
   await _notes.zonedSchedule(
-    at.millisecondsSinceEpoch ~/ 1000,
+    notifId,
     call ? 'مساعدك بيتصل بيك' : 'تذكير',
     text,
     tz.TZDateTime.from(at, tz.UTC),
@@ -83,7 +87,10 @@ Future<void> schedule(DateTime at, String text, bool call, {bool puzzle = false}
   // بنحتفظ بالتذكير عشان ملخص الصبح يقوله
   await updateList('reminders', (list) {
     final old = DateTime.now().subtract(const Duration(days: 1));
-    list.removeWhere((r) => DateTime.parse(r['at']).isBefore(old));
+    list.removeWhere((r) {
+      final parsed = DateTime.tryParse('${r['at'] ?? ''}');
+      return parsed == null || parsed.isBefore(old);
+    });
     list.add({'at': at.toIso8601String(), 'text': text});
   });
 }
@@ -96,8 +103,11 @@ const callPrefix = 'CALL:', wakePrefix = 'WAKE:', notePrefix = 'NOTE:';
 Future<void> armBrief() async {
   final saved = await readList('brief');
   if (saved.isEmpty) return;
+  final hour = (saved.first['hour'] as num?)?.toInt();
+  final minute = (saved.first['minute'] as num?)?.toInt();
+  if (hour == null || minute == null || hour < 0 || hour > 23 || minute < 0 || minute > 59) return;
   final now = DateTime.now();
-  var at = DateTime(now.year, now.month, now.day, saved.first['hour'], saved.first['minute']);
+  var at = DateTime(now.year, now.month, now.day, hour, minute);
   if (!at.isAfter(now)) at = DateTime(now.year, now.month, now.day + 1, at.hour, at.minute);
   await _notes.zonedSchedule(
     briefId,
@@ -120,10 +130,12 @@ Future<void> armBrief() async {
 }
 
 Future<void> enableBrief(TimeOfDay t) async {
-  final android = _notes.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()!;
-  await android.requestNotificationsPermission();
-  await android.requestExactAlarmsPermission();
-  await android.requestFullScreenIntentPermission();
+  final android = _notes.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
+  if (android != null) {
+    await android.requestNotificationsPermission();
+    await android.requestExactAlarmsPermission();
+    await android.requestFullScreenIntentPermission();
+  }
   await updateList('brief', (list) {
     list
       ..clear()
@@ -152,7 +164,7 @@ Future<bool> awake(BuildContext context) async {
     builder: (ctx) => AlertDialog(
       title: Text('صاحي؟ $a + $b = ؟'),
       content: TextField(controller: answer, keyboardType: TextInputType.number),
-      actions: [TextButton(onPressed: () => Navigator.pop(ctx, int.tryParse(answer.text) == a + b), child: const Text('تأكيد'))],
+      actions: [TextButton(onPressed: () => Navigator.pop(ctx, int.tryParse(answer.text.trim()) == a + b), child: const Text('تأكيد'))],
     ),
   );
   Future.delayed(const Duration(milliseconds: 500), answer.dispose);
@@ -172,6 +184,7 @@ class IncomingCall extends StatelessWidget {
         body: Center(
           child: Column(mainAxisSize: MainAxisSize.min, children: [
             const Icon(Icons.ring_volume, size: 80),
+            const SizedBox(height: 12),
             Text(text == briefPayload ? 'ملخص يومك' : text, style: Theme.of(context).textTheme.headlineSmall),
             const SizedBox(height: 40),
             FilledButton.icon(
@@ -179,7 +192,9 @@ class IncomingCall extends StatelessWidget {
                 label: const Text('رد'),
                 onPressed: () async {
                   if (puzzle && !await awake(context)) return;
-                  final opener = text == briefPayload ? await briefOpener() : null;
+                  final opener = text == briefPayload
+                      ? await briefOpener()
+                      : 'ابدأ المكالمة انت وفكّر المستخدم بلطف وبالمصري بإن ده ميعاد: $text';
                   await _dismiss(id);
                   if (context.mounted) {
                     Navigator.pushReplacement(context, MaterialPageRoute(builder: (_) => LivePage(opener: opener)));
@@ -270,9 +285,9 @@ class _ExtraPageState extends State<ExtraPage> {
     if (time == null) return;
     final now = DateTime.now();
     var at = DateTime(now.year, now.month, now.day, time.hour, time.minute);
-    if (!at.isAfter(now)) at = at.add(const Duration(days: 1));
+    if (!at.isAfter(now)) at = DateTime(now.year, now.month, now.day + 1, time.hour, time.minute);
     try {
-      await schedule(at, text.text.isEmpty ? 'اصحى!' : text.text, call, puzzle: puzzle);
+      await schedule(at, text.text.trim().isEmpty ? 'اصحى!' : text.text.trim(), call, puzzle: puzzle);
       say('اتظبط الساعة ${time.hour}:${time.minute.toString().padLeft(2, '0')}');
     } catch (e) {
       say('$e');

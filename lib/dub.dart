@@ -30,6 +30,13 @@ Future<double> _seconds(String path) async {
   return d;
 }
 
+Future<void> _deleteQuiet(String path) async {
+  try {
+    final f = File(path);
+    if (await f.exists()) await f.delete();
+  } catch (_) {}
+}
+
 Future<http.Response> _post(String model, Map<String, dynamic> body) async => http
     .post(Uri.parse('$geminiBase/models/$model:generateContent'),
         headers: {'x-goog-api-key': await keyOf('Gemini'), 'Content-Type': 'application/json'}, body: jsonEncode(body))
@@ -57,23 +64,38 @@ Future<List<Map<String, dynamic>>> _translate(String audio, String lang) async {
     'generationConfig': {'responseMimeType': 'application/json'},
   };
   Object? error;
-  for (final model in const ['gemini-3.8-flash', 'gemini-3.5-flash-lite']) {
+  for (final model in const ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite']) {
     try {
       final d = decode(await _post(model, body));
-      final parts = d['candidates'][0]['content']['parts'] as List;
-      final raw = parts.where((p) => p['thought'] != true).map((p) => p['text'] ?? '').join();
-      return [
-        for (final s in jsonDecode(raw) as List)
-          if ('${s['text'] ?? ''}'.trim().isNotEmpty)
-            {
-              'start': (s['start'] as num).toDouble(),
-              'end': (s['end'] as num).toDouble(),
-              'speaker': (s['speaker'] as num?)?.toInt() ?? 1,
-              'female': s['gender'] == 'f',
-              'original': '${s['original'] ?? ''}'.trim(),
-              'text': '${s['text']}'.trim(),
-            }
-      ];
+      final candidates = d['candidates'] as List?;
+      final firstCandidate = (candidates != null && candidates.isNotEmpty) ? candidates.first : null;
+      final parts = firstCandidate?['content']?['parts'] as List?;
+      if (parts == null) throw 'مفيش رد من خدمة الترجمة';
+      var raw = parts.where((p) => p['thought'] != true).map((p) => p['text'] ?? '').join().trim();
+      final fenced = RegExp(r'```(?:json)?\s*([\s\S]*?)```', caseSensitive: false).firstMatch(raw);
+      if (fenced != null) raw = fenced.group(1)!.trim();
+      final arrStart = raw.indexOf('[');
+      final arrEnd = raw.lastIndexOf(']');
+      if (arrStart >= 0 && arrEnd > arrStart) raw = raw.substring(arrStart, arrEnd + 1);
+      final parsed = jsonDecode(raw);
+      if (parsed is! List) throw 'صيغة الترجمة غير متوقعة';
+      final out = <Map<String, dynamic>>[];
+      for (final s in parsed) {
+        if (s is! Map) continue;
+        final text = '${s['text'] ?? ''}'.trim();
+        final start = num.tryParse('${s['start']}')?.toDouble();
+        final end = num.tryParse('${s['end']}')?.toDouble();
+        if (text.isEmpty || start == null || end == null || !start.isFinite || !end.isFinite || end <= start) continue;
+        out.add({
+          'start': start,
+          'end': end,
+          'speaker': num.tryParse('${s['speaker']}')?.toInt() ?? 1,
+          'female': '${s['gender'] ?? ''}'.toLowerCase() == 'f',
+          'original': '${s['original'] ?? ''}'.trim(),
+          'text': text,
+        });
+      }
+      return out;
     } catch (e) {
       error = e;
     }
@@ -103,9 +125,22 @@ Future<String> _geminiVoice(String model, Line line) async {
     await Future.delayed(const Duration(seconds: 4));
     res = await _post(model, body);
   }
-  final data = decode(res)['candidates'][0]['content']['parts'][0]['inlineData']['data'] as String;
+  final decoded = decode(res);
+  final candidates = decoded['candidates'] as List?;
+  final firstCandidate = (candidates != null && candidates.isNotEmpty) ? candidates.first : null;
+  final parts = firstCandidate?['content']?['parts'] as List?;
+  String? audioB64;
+  if (parts != null) {
+    for (final p in parts) {
+      if (p is Map && p['thought'] != true && p['inlineData']?['data'] is String) {
+        audioB64 = p['inlineData']['data'] as String;
+        break;
+      }
+    }
+  }
+  if (audioB64 == null || audioB64.isEmpty) throw 'مفيش صوت راجع من Gemini';
   final path = await newPath('line.wav');
-  await File(path).writeAsBytes(base64Decode(data));
+  await File(path).writeAsBytes(base64Decode(audioB64));
   return path;
 }
 
@@ -120,13 +155,17 @@ Future<List<String>> _deviceVoices(List<Line> blocks, String lang) async {
   await tts.setSpeechRate(0.5);
   await tts.awaitSynthCompletion(true);
   final paths = <String>[];
-  for (final b in blocks) {
-    final path = await newPath('line.wav');
-    await tts.synthesizeToFile(b.text, path, true);
-    if (!await File(path).exists() || await File(path).length() < 100) throw 'صوت الموبايل ما طلعش ملف';
-    paths.add(path);
+  try {
+    for (final b in blocks) {
+      final path = await newPath('line.wav');
+      await tts.synthesizeToFile(b.text, path, true);
+      if (!await File(path).exists() || await File(path).length() < 100) throw 'صوت الموبايل ما طلعش ملف';
+      paths.add(path);
+    }
+    return paths;
+  } finally {
+    await tts.stop().catchError((_) {});
   }
-  return paths;
 }
 
 /// صوت واحد للفيديو كله: لو Gemini ما كمّلش، بنعيد الكل بصوت الموبايل
@@ -144,6 +183,9 @@ Future<({List<String> paths, bool device})> _voices(List<Line> blocks, String la
         model = 'gemini-3.8-flash-lite-tts';
         continue;
       }
+      for (final p in paths) {
+        await _deleteQuiet(p);
+      }
       step('حصة Gemini خلصت، بكمّل بصوت الموبايل...');
       return (paths: await _deviceVoices(blocks, lang), device: true);
     }
@@ -154,32 +196,40 @@ Future<({List<String> paths, bool device})> _voices(List<Line> blocks, String la
 Future<({String path, bool device})> dubVideo(String video, String lang, void Function(String) step) async {
   step('بطلّع الصوت من الفيديو...');
   final audio = await newPath('source.m4a');
-  await _ffmpeg(['-y', '-i', video, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'aac', '-b:a', '48k', audio],
-      'الفيديو مفيهوش صوت أقدر أقراه');
-  final total = await _seconds(video);
-  if (total > 10 * 60) throw 'الفيديو لازم يكون أقل من 10 دقايق';
+  final tempFiles = <String>[audio];
+  try {
+    await _ffmpeg(['-y', '-i', video, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'aac', '-b:a', '48k', audio],
+        'الفيديو مفيهوش صوت أقدر أقراه');
+    final total = await _seconds(video);
+    if (total > 10 * 60) throw 'الفيديو لازم يكون أقل من 10 دقايق';
 
-  step('بسمع وبترجم...');
-  final lines = <Line>[
-    for (final s in await _translate(audio, lang))
-      if (s['start'] >= 0 && s['start'] < total)
-        (start: s['start'], end: s['end'], female: s['female'], text: s['text'])
-  ];
-  if (lines.isEmpty) throw 'ملقتش كلام في الفيديو';
-  final blocks = groupLines(lines);
+    step('بسمع وبترجم...');
+    final lines = <Line>[
+      for (final s in await _translate(audio, lang))
+        if (s['start'] >= 0 && s['start'] < total)
+          (start: s['start'], end: s['end'], female: s['female'], text: s['text'])
+    ];
+    if (lines.isEmpty) throw 'ملقتش كلام في الفيديو';
+    final blocks = groupLines(lines);
 
-  final voices = await _voices(blocks, lang, step);
+    final voices = await _voices(blocks, lang, step);
+    tempFiles.addAll(voices.paths);
 
-  step('بركّب الصوت على الفيديو...');
-  final clips = schedule(blocks, [for (final p in voices.paths) await _seconds(p)], total);
-  final out = await newPath('dubbed.mp4');
-  await _ffmpeg([
-    '-y', '-i', video,
-    for (final p in voices.paths) ...['-i', p],
-    '-filter_complex', dubFilter(clips),
-    '-map', '0:v:0', '-map', '[a]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', out,
-  ], 'مقدرتش أركّب الصوت على الفيديو');
-  return (path: out, device: voices.device);
+    step('بركّب الصوت على الفيديو...');
+    final clips = schedule(blocks, [for (final p in voices.paths) await _seconds(p)], total);
+    final out = await newPath('dubbed.mp4');
+    await _ffmpeg([
+      '-y', '-i', video,
+      for (final p in voices.paths) ...['-i', p],
+      '-filter_complex', dubFilter(clips),
+      '-map', '0:v:0', '-map', '[a]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', out,
+    ], 'مقدرتش أركّب الصوت على الفيديو');
+    return (path: out, device: voices.device);
+  } finally {
+    for (final p in tempFiles) {
+      await _deleteQuiet(p);
+    }
+  }
 }
 
 /// الاستوديو نفسه واقف (رصيد خلص أو السيرفر عطلان)، مش غلطة من المستخدم
@@ -189,46 +239,54 @@ class StudioPaused {
 
 /// الاحترافي: نفس صوت المتكلم، والموسيقى والمؤثرات الأصلية زي ما هي
 Future<String> studioDub(String video, String lang, void Function(String) step) async {
+  final user = FirebaseAuth.instance.currentUser;
+  if (user == null) throw 'سجل دخول الأول';
   step('بطلّع الصوت من الفيديو...');
   final total = await _seconds(video);
   if (total > 5 * 60) throw 'الاستوديو للفيديوهات لحد 5 دقايق';
   final small = await newPath('source.m4a');
-  await _ffmpeg(['-y', '-i', video, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'aac', '-b:a', '48k', small],
-      'الفيديو مفيهوش صوت أقدر أقراه');
   final full = await newPath('full.m4a');
-  await _ffmpeg(['-y', '-i', video, '-vn', '-ac', '2', '-ar', '44100', '-c:a', 'aac', '-b:a', '160k', full],
-      'مقدرتش أعالج ملف الصوت');
-
-  step('بسمع وبترجم...');
-  final lines = await _translate(small, lang);
-  if (lines.isEmpty) throw 'ملقتش كلام في الفيديو';
-
-  step('الاستوديو بيقلّد الأصوات... ممكن ياخد كام دقيقة');
-  final token = await FirebaseAuth.instance.currentUser!.getIdToken();
-  final req = http.MultipartRequest('POST', Uri.parse('$dubUrl/dub'))
-    ..headers['Authorization'] = 'Bearer $token'
-    ..fields['lines'] = jsonEncode(lines)
-    ..fields['consent'] = 'yes'
-    ..files.add(await http.MultipartFile.fromPath('audio', full));
-  final http.Response res;
-  try {
-    res = await http.Response.fromStream(await req.send().timeout(const Duration(minutes: 15)))
-        .timeout(const Duration(minutes: 15));
-  } on TimeoutException {
-    throw const StudioPaused();
-  }
-  if (res.statusCode != 200) {
-    // 400 و 401 و 429 رسايل من السيرفر بتاعنا للمستخدم. أي حاجة تانية معناها إن الاستوديو واقف
-    if (const [400, 401, 429].contains(res.statusCode)) decode(res);
-    debugPrint('STUDIO ${res.statusCode}: ${res.body}');
-    throw const StudioPaused();
-  }
   final track = await newPath('studio.m4a');
-  await File(track).writeAsBytes(res.bodyBytes);
+  try {
+    await _ffmpeg(['-y', '-i', video, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'aac', '-b:a', '48k', small],
+        'الفيديو مفيهوش صوت أقدر أقراه');
+    await _ffmpeg(['-y', '-i', video, '-vn', '-ac', '2', '-ar', '44100', '-c:a', 'aac', '-b:a', '160k', full],
+        'مقدرتش أعالج ملف الصوت');
 
-  step('بركّب الصوت على الفيديو...');
-  final out = await newPath('dubbed.mp4');
-  await _ffmpeg(['-y', '-i', video, '-i', track, '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy', out],
-      'مقدرتش أركّب الصوت على الفيديو');
-  return out;
+    step('بسمع وبترجم...');
+    final lines = await _translate(small, lang);
+    if (lines.isEmpty) throw 'ملقتش كلام في الفيديو';
+
+    step('الاستوديو بيقلّد الأصوات... ممكن ياخد كام دقيقة');
+    final token = await user.getIdToken().timeout(const Duration(seconds: 15));
+    final req = http.MultipartRequest('POST', Uri.parse('$dubUrl/dub'))
+      ..headers['Authorization'] = 'Bearer $token'
+      ..fields['lines'] = jsonEncode(lines)
+      ..fields['consent'] = 'yes'
+      ..files.add(await http.MultipartFile.fromPath('audio', full));
+    final http.Response res;
+    try {
+      res = await http.Response.fromStream(await req.send().timeout(const Duration(minutes: 15)))
+          .timeout(const Duration(minutes: 15));
+    } on TimeoutException {
+      throw const StudioPaused();
+    }
+    if (res.statusCode != 200) {
+      // 400 و 401 و 429 رسايل من السيرفر بتاعنا للمستخدم. أي حاجة تانية معناها إن الاستوديو واقف
+      if (const [400, 401, 429].contains(res.statusCode)) decode(res);
+      debugPrint('STUDIO ${res.statusCode}: ${res.body}');
+      throw const StudioPaused();
+    }
+    await File(track).writeAsBytes(res.bodyBytes);
+
+    step('بركّب الصوت على الفيديو...');
+    final out = await newPath('dubbed.mp4');
+    await _ffmpeg(['-y', '-i', video, '-i', track, '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy', out],
+        'مقدرتش أركّب الصوت على الفيديو');
+    return out;
+  } finally {
+    await _deleteQuiet(small);
+    await _deleteQuiet(full);
+    await _deleteQuiet(track);
+  }
 }

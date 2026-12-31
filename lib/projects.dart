@@ -113,8 +113,10 @@ Future<String> exportZip(Project project) async {
 
 // ---------- الحفظ: ملف لكل مشروع، وفولدر لكل مستخدم ----------
 Future<Directory> _dir() async {
+  final uid = FirebaseAuth.instance.currentUser?.uid;
+  if (uid == null) throw 'سجل دخول الأول';
   final root = (await getApplicationDocumentsDirectory()).path;
-  return Directory('$root/projects_${FirebaseAuth.instance.currentUser!.uid}').create(recursive: true);
+  return Directory('$root/projects_$uid').create(recursive: true);
 }
 
 Future<void> _queue = Future.value();

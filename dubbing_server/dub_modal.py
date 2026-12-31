@@ -61,12 +61,17 @@ class Studio:
         @api.post("/dub")
         def dub(audio: UploadFile = File(...), lines: str = Form(...), consent: str = Form(""),
                 authorization: str = Header("")):
+            import math
             # من غير مشروع محدد أي توكن من أي مشروع هيعدي، فنرفض
             if not project:
                 fail(500, "السيرفر اتنشر من غير FIREBASE_PROJECT_ID")
+            auth_parts = authorization.strip().split(None, 1)
+            raw_token = auth_parts[1].strip() if len(auth_parts) == 2 and auth_parts[0].lower() == "bearer" else ""
+            if not raw_token:
+                fail(401, "سجل دخول تاني")
             try:
                 user = id_token.verify_firebase_token(
-                    authorization.removeprefix("Bearer "), google_requests.Request(), audience=project)
+                    raw_token, google_requests.Request(), audience=project)
                 assert user and user.get("email_verified")
             except Exception:
                 fail(401, "سجل دخول تاني")
@@ -74,20 +79,47 @@ class Studio:
                 fail(400, "لازم توافق إن معاك إذن أصحاب الأصوات")
             # بالأسبوع، لأن Modal Dict بيمسح المدخلات اللي محدش لمسها 7 أيام
             key = f"{user['sub']}:{time.strftime('%G-%V')}"
-            items = json.loads(lines)
-            if not 0 < len(items) <= 150:
+            try:
+                raw_items = json.loads(lines)
+            except Exception:
+                fail(400, "صيغة الجمل غير صالحة")
+            if not isinstance(raw_items, list) or not 0 < len(raw_items) <= 150:
                 fail(400, "عدد الجمل مش مناسب")
+
+            max_upload = 30 * 1024 * 1024
+            payload = audio.file.read(max_upload + 1)
+            if len(payload) > max_upload:
+                fail(413, "حجم ملف الصوت أكبر من 30 ميجا")
 
             with tempfile.TemporaryDirectory() as tmp:
                 work = Path(tmp)
                 source = work / "source.wav"
-                (work / "upload").write_bytes(audio.file.read(30 * 1024 * 1024))
+                (work / "upload").write_bytes(payload)
                 engine.ffmpeg("-i", work / "upload", "-t", "300", "-ac", "2", "-ar", "44100", source)
                 length = engine.seconds(source)
-                items = [{"speaker": int(l["speaker"]), "start": max(0.0, float(l["start"])),
-                          "end": min(length, float(l["end"])), "text": str(l["text"])[:600],
-                          "original": str(l.get("original", ""))[:600]} for l in items]
-                items = [l for l in items if l["end"] - l["start"] > 0.2 and l["text"].strip()]
+                items = []
+                for l in raw_items:
+                    if not isinstance(l, dict):
+                        continue
+                    try:
+                        speaker = int(l.get("speaker", 1))
+                        start = float(l["start"])
+                        end = float(l["end"])
+                    except Exception:
+                        continue
+                    if not (math.isfinite(start) and math.isfinite(end)):
+                        continue
+                    start = max(0.0, start)
+                    end = min(length, end)
+                    text = str(l.get("text", ""))[:600].strip()
+                    if end - start > 0.2 and text:
+                        items.append({
+                            "speaker": speaker,
+                            "start": start,
+                            "end": end,
+                            "text": text,
+                            "original": str(l.get("original", ""))[:600],
+                        })
                 if not items:
                     fail(400, "مفيش كلام ينفع يتدبلج")
                 total_key = f"all:{time.strftime('%G-%V')}"
