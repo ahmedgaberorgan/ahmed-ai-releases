@@ -102,13 +102,16 @@ async function free(data, uid, env) {
         parameters: { type: 'object', properties: openProps('string'), required: ['name'] } } }];
   }
   let stream;
-  try {
-    // التفكير مقفول: وهو شغال الرد بيتأخر وممكن ياكل كل الـ max_tokens ويرجع فاضي
-    stream = await env.AI.run(FREE_MODEL,
-      { messages, stream: true, max_tokens: 2048, chat_template_kwargs: { enable_thinking: false }, ...extra });
-  } catch (e) {
-    console.error('AI', e);
-    return no(502, 'الموديل المجاني مش متاح دلوقتي، جرّب بعد شوية');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      // التفكير مقفول: وهو شغال الرد بيتأخر وممكن ياكل كل الـ max_tokens ويرجع فاضي
+      stream = await env.AI.run(FREE_MODEL,
+        { messages, stream: true, max_tokens: 2048, chat_template_kwargs: { enable_thinking: false }, ...extra });
+      break;
+    } catch (e) {
+      console.error('AI', attempt, e);
+      if (attempt === 1) return no(502, 'الموديل المجاني مش متاح دلوقتي، جرّب بعد شوية');
+    }
   }
   const ttl = { expirationTtl: 172800 };
   // بنخصم من الحصة بعد ما الموديل يقبل الطلب، وKV ما يوقعش الطلب لو رفض كتابة سريعة
@@ -184,16 +187,43 @@ async function handle(req, env) {
     if (used >= 50) return no(429, 'خلصت طلبات النهارده');
 
     const web = data.web === true;
-    const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent',
-      { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env.GEMINI_KEY },
-        body: JSON.stringify({ contents: data.contents,
-          ...(web && { tools: [{ google_search: {} }] }),
-          ...(data.remind === true && !web && {
-            tools: [{ functionDeclarations: [{ ...REMINDER,
-              parameters: { type: 'OBJECT', properties: reminderProps('STRING', 'INTEGER', 'BOOLEAN') } },
-              { ...OPEN, parameters: { type: 'OBJECT', properties: openProps('STRING'), required: ['name'] } }] }],
-            systemInstruction: { parts: [{ text: rules(data.now) }] },
-          }) }) });
+    const baseBody = {
+      contents: data.contents,
+      ...(web && { tools: [{ google_search: {} }] }),
+      ...(data.remind === true && !web && {
+        tools: [{ functionDeclarations: [{ ...REMINDER,
+          parameters: { type: 'OBJECT', properties: reminderProps('STRING', 'INTEGER', 'BOOLEAN') } },
+          { ...OPEN, parameters: { type: 'OBJECT', properties: openProps('STRING'), required: ['name'] } }] }],
+        systemInstruction: { parts: [{ text: rules(data.now) }] },
+      }),
+    };
+    const geminiModels = [
+      { id: 'gemini-3.8-flash', timeoutMs: 15000, lowThinking: true },
+      { id: 'gemini-3.5-flash-lite', timeoutMs: 20000, lowThinking: false },
+    ];
+    let r;
+    for (const m of geminiModels) {
+      try {
+        r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m.id}:generateContent`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env.GEMINI_KEY },
+          body: JSON.stringify({
+            ...baseBody,
+            ...(m.lowThinking && { generationConfig: { thinkingConfig: { thinkingLevel: 'low' } } }),
+          }),
+          signal: AbortSignal.timeout(m.timeoutMs),
+        });
+        if (r.ok || ![429, 500, 502, 503, 504].includes(r.status)) break;
+        console.error('GEMINI fallback', m.id, r.status);
+      } catch (e) {
+        console.error('GEMINI timeout/error', m.id, e);
+        r = null;
+      }
+    }
+    if (!r) return no(503, 'الموديل عليه ضغط دلوقتي، جرّب تاني بعد شوية');
     if (r.ok) await env.LIMITS.put(day, String(used + 1), { expirationTtl: 172800 }).catch(() => {});
+    if ([503, 502, 504].includes(r.status)) {
+      return no(r.status, 'الموديل عليه ضغط دلوقتي، جرّب تاني بعد شوية');
+    }
     return new Response(r.body, { status: r.status, headers: { 'Content-Type': 'application/json' } });
 }

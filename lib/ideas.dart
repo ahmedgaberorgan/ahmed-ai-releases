@@ -23,7 +23,16 @@ Future<String> smart(List contents) async {
       ], image: files.isEmpty ? null : files.first['data'] as String);
     }
   }
-  if (serverUrl.isEmpty || purchaseToken == null) return (await gemini('gemini-3.8-flash', contents)).text;
+  Future<String> direct() async {
+    try {
+      return (await gemini('gemini-3.8-flash', contents, limit: const Duration(seconds: 25))).text;
+    } on Blocked {
+      rethrow;
+    } catch (_) {
+      return (await gemini('gemini-3.5-flash-lite', contents, limit: const Duration(seconds: 25))).text;
+    }
+  }
+  if (serverUrl.isEmpty || purchaseToken == null) return direct();
   final res = await http
       .post(Uri.parse(serverUrl),
           headers: {
@@ -31,10 +40,10 @@ Future<String> smart(List contents) async {
             'Authorization': 'Bearer ${await FirebaseAuth.instance.currentUser!.getIdToken()}',
           },
           body: jsonEncode({'purchaseToken': purchaseToken, 'contents': contents}))
-      .timeout(wait);
+      .timeout(const Duration(seconds: 25));
   if (res.statusCode == 402) {
     purchaseToken = null;
-    return (await gemini('gemini-3.8-flash', contents)).text;
+    return direct();
   }
   return (decode(res)['candidates'][0]['content']['parts'] as List).map((p) => p['text'] ?? '').join();
 }
@@ -71,7 +80,7 @@ class _IdeasSectionState extends State<IdeasSection> {
         }
       ]);
     } catch (e) {
-      result = '$e';
+      result = friendly(e);
     }
     if (mounted) setState(() => busy = false);
   }

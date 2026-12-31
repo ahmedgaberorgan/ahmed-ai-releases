@@ -83,7 +83,7 @@ class _ToolsPageState extends State<ToolsPage> {
   Future<void> summarize(String path) => run('بلخّص التسجيل...', () async {
         unsummarized = path;
         final audio = base64Encode(await File(path).readAsBytes());
-        summary = (await gemini('gemini-3.8-flash', [
+        final contents = [
           {
             'role': 'user',
             'parts': [
@@ -91,7 +91,14 @@ class _ToolsPageState extends State<ToolsPage> {
               {'inlineData': {'mimeType': 'audio/mp4', 'data': audio}},
             ]
           }
-        ])).text;
+        ];
+        try {
+          summary = (await gemini('gemini-3.8-flash', contents)).text;
+        } on Blocked {
+          rethrow;
+        } catch (_) {
+          summary = (await gemini('gemini-3.5-flash-lite', contents)).text;
+        }
         unsummarized = null;
       });
 

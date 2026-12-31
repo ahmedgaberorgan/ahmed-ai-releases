@@ -62,10 +62,16 @@ Future<void> forgetGeminiKey() async {
 
 /// أخطاء الشبكة برسالة مفهومة، والتفاصيل تحتها عشان تعرف السبب
 String friendly(Object e) {
-  if (e is TimeoutException) return 'الخدمة اتأخرت، جرّب تاني';
+  if (e is TimeoutException) return 'الموديل اتأخر في الرد، جرّب تاني أو اختار موديل تاني';
   final s = '$e';
   if (e is http.ClientException || s.contains('SocketException') || s.contains('HandshakeException')) {
     return 'مقدرتش أوصل للخدمة، اتأكد من الإنترنت\n$s';
+  }
+  if (RegExp(r'503|high demand|UNAVAILABLE|overloaded', caseSensitive: false).hasMatch(s)) {
+    return 'الموديل عليه ضغط دلوقتي (503)، جرّب تاني بعد شوية أو استخدم Gemma 4';
+  }
+  if (RegExp(r'502|504|bad gateway|gateway timeout', caseSensitive: false).hasMatch(s)) {
+    return 'السيرفر اتأخر أو مش متاح مؤقتاً، جرّب تاني بعد شوية';
   }
   return s;
 }
@@ -73,6 +79,11 @@ String friendly(Object e) {
 dynamic decode(http.Response res) {
   if (res.statusCode >= 200 && res.statusCode < 300) return jsonDecode(utf8.decode(res.bodyBytes));
   if (res.statusCode == 429) throw 'خلصت الحصة المجانية دلوقتي، استنى شوية أو جرّب موديل تاني';
+  if (res.statusCode == 503) throw 'الموديل عليه ضغط دلوقتي (503)، جرّب تاني بعد شوية أو استخدم Gemma 4';
+  if (res.statusCode == 502 || res.statusCode == 504) {
+    throw 'السيرفر اتأخر أو مش متاح مؤقتاً (${res.statusCode})، جرّب تاني بعد شوية';
+  }
+  if (res.statusCode == 500) throw 'حصل خطأ مؤقت في السيرفر (500)، جرّب تاني بعد شوية';
   String? why;
   try {
     final e = jsonDecode(utf8.decode(res.bodyBytes));

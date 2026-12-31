@@ -57,6 +57,8 @@ class _ChatPageState extends State<ChatPage> {
   String partial = ''; // الرد وهو بيتكتب
   Convo? replying; // المحادثة اللي مستنية رد
   Stopper? stopper;
+  String? lastError; // آخر خطأ حصل عشان نعرضه للمستخدم من غير ما نمسح رسالته
+  Convo? errorConvo;
 
   @override
   void initState() {
@@ -113,6 +115,8 @@ class _ChatPageState extends State<ChatPage> {
           c.messages.add(msg);
           input.clear();
           image = null;
+          lastError = null;
+          errorConvo = null;
         });
         if (c == convo) toEnd();
         await keep(c); // رسالتك تتحفظ حتى لو التطبيق اتقفل وإحنا مستنيين
@@ -121,19 +125,53 @@ class _ChatPageState extends State<ChatPage> {
           // رسم صورة مرة واحدة، وبعدها نرجع للشات العادي
           if (mounted && mode == Mode.draw) setState(() => mode = Mode.chat);
         } catch (e) {
-          c.messages.remove(msg);
-          if (c == convo && mounted) {
-            setState(() {
-              input.text = typed;
-              input.selection = TextSelection.collapsed(offset: typed.length);
-              image = attached;
-            });
+          // لو المستخدم وقّف الرد بنفسه قبل ما كلام يوصل، نرجّع الرسالة لمربع الكتابة
+          if ('$e' == 'وقفت الرد') {
+            c.messages.remove(msg);
+            if (c == convo && mounted) {
+              setState(() {
+                input.text = typed;
+                input.selection = TextSelection.collapsed(offset: typed.length);
+                image = attached;
+              });
+            }
+            if (c.messages.isEmpty) {
+              await deleteConvo(c);
+              if (mounted) setState(() => convos.removeWhere((x) => x.id == c.id));
+            } else {
+              await keep(c);
+            }
+            return;
           }
-          if (c.messages.isEmpty) {
-            await deleteConvo(c);
-            if (mounted) setState(() => convos.removeWhere((x) => x.id == c.id));
-          } else {
-            await keep(c);
+          // في أي خطأ تاني (زي 503 أو تأخير)، الرسالة تفضل موجودة ونعرض زرار إعادة المحاولة
+          if (mounted) {
+            setState(() {
+              lastError = friendly(e);
+              errorConvo = c;
+            });
+            if (c == convo) toEnd();
+          }
+          rethrow;
+        }
+      });
+
+  /// يعيد محاولة آخر رسالة من غير ما يمسحها أو يكررها
+  void retryLast() => run(() async {
+        final c = convo;
+        if (c.messages.isEmpty || !c.messages.last.user) return;
+        setState(() {
+          lastError = null;
+          errorConvo = null;
+        });
+        try {
+          await answer(c, web: mode == Mode.web, draw: mode == Mode.draw, remind: mode == Mode.chat);
+        } catch (e) {
+          if (mounted && '$e' != 'وقفت الرد') {
+            setState(() {
+              lastError = friendly(e);
+              errorConvo = c;
+            });
+            if (c == convo) toEnd();
           }
           rethrow;
         }
@@ -542,6 +580,42 @@ class _ChatPageState extends State<ChatPage> {
                     const Align(
                       alignment: AlignmentDirectional.centerEnd,
                       child: Padding(padding: EdgeInsets.all(8), child: SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2))),
+                    ),
+                  if (lastError != null && errorConvo == convo)
+                    Card(
+                      color: const Color(0xFF3B1D2A),
+                      margin: const EdgeInsets.only(top: 4, bottom: 8),
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                          Text(lastError!, style: const TextStyle(color: Color(0xFFFFB4C2), fontSize: 13)),
+                          const SizedBox(height: 8),
+                          Row(children: [
+                            TextButton.icon(
+                              onPressed: busy ? null : retryLast,
+                              icon: const Icon(Icons.refresh, size: 16),
+                              label: const Text('جرّب تاني'),
+                            ),
+                            TextButton.icon(
+                              onPressed: () {
+                                Clipboard.setData(ClipboardData(text: lastError!));
+                                toast(context, 'اتنسخ');
+                              },
+                              icon: const Icon(Icons.copy, size: 16),
+                              label: const Text('نسخ'),
+                            ),
+                            const Spacer(),
+                            IconButton(
+                              tooltip: 'إغلاق',
+                              icon: const Icon(Icons.close, size: 18),
+                              onPressed: () => setState(() {
+                                lastError = null;
+                                errorConvo = null;
+                              }),
+                            ),
+                          ]),
+                        ]),
+                      ),
                     ),
                 ]),
         ),

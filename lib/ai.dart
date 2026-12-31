@@ -43,7 +43,7 @@ const List<Map<String, dynamic>> models = [
 ];
 
 /// أقصى سكوت من الموديل قبل ما نجرب غيره
-const patience = Duration(seconds: 45);
+const patience = Duration(seconds: 25);
 
 /// رد Gemini بيظهر حتة حتة، فمفيش تحميل من غير نهاية
 Future<String> geminiStream(String model, List contents,
@@ -76,9 +76,12 @@ Future<String> geminiStream(String model, List contents,
         if (remind) 'tools': [{'functionDeclarations': [reminderTool, openTool]}],
         if (remind) 'systemInstruction': {'parts': [{'text': chatRules()}]},
       });
-    // لو مفيش أي رد من السيرفر في 30 ثانية نجرب البديل
-    final res = await client.send(req).timeout(const Duration(seconds: 30));
-    if (res.statusCode != 200) decode(await http.Response.fromStream(res).timeout(patience));
+    // مهلة اتصال أولية أقصر عشان ما يعلّقش 30 ثانية لو الموديل مزحوم
+    final connectWait = firstWait ?? const Duration(seconds: 15);
+    final res = await client.send(req).timeout(connectWait);
+    if (res.statusCode != 200) {
+      decode(await http.Response.fromStream(res).timeout(const Duration(seconds: 10)));
+    }
     await for (final line in res.stream
         .timeout(patience)
         .transform(const Utf8Decoder(allowMalformed: true))
@@ -180,6 +183,8 @@ Future<({String text, Uint8List? image})> gemini(String model, List contents,
             headers: {'Content-Type': 'application/json', 'x-goog-api-key': await keyOf('Gemini')},
             body: jsonEncode({
               'contents': contents,
+              if (model == 'gemini-3.8-flash' || model == 'gemini-4-hydrogen')
+                'generationConfig': {'thinkingConfig': {'thinkingLevel': 'low'}},
               if (web) 'tools': [{'google_search': {}}],
               if (remind) 'tools': [{'functionDeclarations': [reminderTool, openTool]}],
               if (remind) 'systemInstruction': {'parts': [{'text': chatRules()}]},
@@ -229,7 +234,8 @@ Future<({String text, Uint8List? image})> gemini(String model, List contents,
   return (text: text, image: image);
 }
 
-Future<String> _compatible(String name, String url, String model, List<Msg> chat) async {
+Future<String> _compatible(String name, String url, String model, List<Msg> chat,
+    {Duration timeout = const Duration(seconds: 25)}) async {
   final res = await http
       .post(Uri.parse(url),
           headers: {'Content-Type': 'application/json', 'Authorization': 'Bearer ${await keyOf(name)}'},
@@ -241,7 +247,7 @@ Future<String> _compatible(String name, String url, String model, List<Msg> chat
                   {'role': m.user ? 'user' : 'assistant', 'content': m.text.isEmpty ? '(صورة)' : m.text}
             ],
           }))
-      .timeout(wait);
+      .timeout(timeout);
   final data = decode(res);
   final choices = data is Map ? data['choices'] : null;
   if (choices is! List || choices.isEmpty) throw 'مفيش رد، جرّب صيغة تانية';
@@ -283,9 +289,9 @@ Future<Msg> ask(List<Msg> chat,
   }
 
   Future<Msg> google(String m, String by, [Duration? firstWait]) async {
-    // المشترك على السيرفر الرد بييجي مرة واحدة
+    // المشترك على السيرفر الرد بييجي مرة واحدة — بمهلة معقولة بدل 90 ثانية
     if (serverUrl.isNotEmpty && purchaseToken != null && m == 'gemini-3.8-flash') {
-      final r = await gemini(m, contents(recent), web: web, remind: remind && !web, limit: wait);
+      final r = await gemini(m, contents(recent), web: web, remind: remind && !web, limit: firstWait ?? const Duration(seconds: 25));
       return Msg(false, r.text, image: r.image, by: by);
     }
     final text = await geminiStream(m, contents(recent), web: web, remind: remind && !web, onText: onText, stop: stop, firstWait: firstWait);
@@ -298,40 +304,49 @@ Future<Msg> ask(List<Msg> chat,
   }
   if (web) {
     try {
-      return await google('gemini-3.8-flash', 'بحث جوجل', const Duration(seconds: 25));
+      return await google('gemini-3.8-flash', 'بحث جوجل', const Duration(seconds: 12));
     } on Blocked {
       rethrow;
     } catch (_) {
       if ((stop?.stopped ?? false) || !hasKey.value) rethrow;
-      return google('gemini-3.5-flash-lite', 'بحث جوجل (سريع)');
+      return google('gemini-3.5-flash-lite', 'بحث جوجل (سريع)', const Duration(seconds: 15));
     }
   }
   final noKey = !hasKey.value && purchaseToken == null && serverUrl.isNotEmpty;
   if (model == 'free' || model == 'auto' && noKey) return free();
-  if (model == 'groq') {
-    return Msg(false, await _compatible('Groq', 'https://api.groq.com/openai/v1/chat/completions', 'openai/gpt-oss-120b', recent), by: 'GPT-OSS');
-  }
-  if (model == 'router') {
-    return Msg(false, await _compatible('OpenRouter', 'https://openrouter.ai/api/v1/chat/completions', 'openrouter/free', recent), by: 'OpenRouter');
-  }
-  // الترتيب: الأسرع الأول. ولو اختار موديل بعينه نبدأ بيه، ولو مزحوم ما نسيبوش من غير رد
+  // الترتيب: الأسرع الأول. ولو اختار موديل بعينه نبدأ بيه، ولو مزحوم أو اتأخر نبدّل بسرعة لموديل شغال
   const names = {
     'gemini-3.8-flash': 'Gemini 3.8 Flash',
     'gemini-3.5-flash-lite': 'Gemini 3.5 Flash-Lite',
     'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
+    'groq': 'GPT-OSS',
+    'router': 'OpenRouter',
   };
   final chosen = model == 'auto' ? null : names[model] ?? model;
   final canDirect = hasKey.value || purchaseToken == null;
   // بنضيف Groq بس لو المستخدم رابط مفتاحه، من غير ما نطلبه منه
   final hasGroq = (await storage.read(key: 'Groq'))?.isNotEmpty ?? false;
+  final hasRouter = (await storage.read(key: 'OpenRouter'))?.isNotEmpty ?? false;
   final attempts = <(String, Future<Msg> Function(Duration))>[
-    if (chosen != null) (chosen, (d) => google(model, chosen, d)),
+    if (model == 'groq')
+      ('GPT-OSS', (d) async => Msg(false, await _compatible('Groq', 'https://api.groq.com/openai/v1/chat/completions', 'openai/gpt-oss-120b', recent, timeout: d), by: 'GPT-OSS'))
+    else if (model == 'router')
+      ('OpenRouter', (d) async => Msg(false, await _compatible('OpenRouter', 'https://openrouter.ai/api/v1/chat/completions', 'openrouter/free', recent, timeout: d), by: 'OpenRouter'))
+    else if (chosen != null)
+      (chosen, (d) => google(model, chosen, d)),
     if (serverUrl.isNotEmpty) ('Gemma 4', (d) => free(d)),
     // سيرفرات تانية خالص، لما جوجل تبقى مزحومة. من غير صور
-    if (hasGroq && lastImage < 0)
-      ('Groq', (d) async => Msg(false, await _compatible('Groq', 'https://api.groq.com/openai/v1/chat/completions', 'openai/gpt-oss-120b', recent).timeout(d), by: 'Groq')),
-    for (final e in names.entries)
-      if (e.key != model && (canDirect || e.key == 'gemini-3.8-flash')) (e.value, (d) => google(e.key, e.value, d)),
+    if (model != 'groq' && hasGroq && lastImage < 0)
+      ('Groq', (d) async => Msg(false, await _compatible('Groq', 'https://api.groq.com/openai/v1/chat/completions', 'openai/gpt-oss-120b', recent, timeout: d), by: 'Groq')),
+    if (model != 'router' && hasRouter && lastImage < 0)
+      ('OpenRouter', (d) async => Msg(false, await _compatible('OpenRouter', 'https://openrouter.ai/api/v1/chat/completions', 'openrouter/free', recent, timeout: d), by: 'OpenRouter')),
+    for (final e in const {
+      'gemini-3.8-flash': 'Gemini 3.8 Flash',
+      'gemini-3.5-flash-lite': 'Gemini 3.5 Flash-Lite',
+      'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
+    }.entries)
+      if (e.key != model && (canDirect || e.key == 'gemini-3.8-flash') && (hasKey.value || purchaseToken != null))
+        (e.value, (d) => google(e.key, e.value, d)),
   ];
   final now = DateTime.now();
   bool cooling((String, Object) a) => _cooling[a.$1]?.isAfter(now) ?? false;
@@ -339,10 +354,10 @@ Future<Msg> ask(List<Msg> chat,
   final failures = <String>[];
   for (var i = 0; i < ordered.length; i++) {
     final (name, attempt) = ordered[i];
-    // آخر محاولة ناخد فيها وقتنا، والصورة محتاجة وقت رفع
+    // آخر محاولة ناخد فيها وقتنا، والباقي يبدّل بسرعة لو الموديل مزحوم أو ساكت
     final patient = i == ordered.length - 1;
     try {
-      final seconds = patient ? 45 : (lastImage >= 0 ? 25 : (name == chosen ? 20 : 12));
+      final seconds = patient ? 25 : (lastImage >= 0 ? 18 : (name == chosen ? 10 : 8));
       final reply = await attempt(Duration(seconds: seconds));
       _cooling.remove(name);
       // نقول للمستخدم مين اللي رد بدل اللي اختاره
@@ -355,7 +370,8 @@ Future<Msg> ask(List<Msg> chat,
     } catch (e) {
       if (stop?.stopped ?? false) rethrow;
       final quota = RegExp(r'429|quota|RESOURCE_EXHAUSTED|خلصت|حصة', caseSensitive: false).hasMatch('$e');
-      _cooling[name] = DateTime.now().add(Duration(minutes: quota ? 10 : 2));
+      final overloaded = RegExp(r'503|high demand|UNAVAILABLE|overloaded|ضغط', caseSensitive: false).hasMatch('$e');
+      _cooling[name] = DateTime.now().add(Duration(minutes: quota ? 10 : (overloaded ? 3 : 2)));
       failures.add('$name: ${friendly(e)}');
     }
   }
@@ -363,7 +379,7 @@ Future<Msg> ask(List<Msg> chat,
 }
 
 Future<String> transcribe(String path) async {
-  final r = await gemini('gemini-3.8-flash', [
+  final contents = [
     {
       'role': 'user',
       'parts': [
@@ -371,6 +387,14 @@ Future<String> transcribe(String path) async {
         {'inlineData': {'mimeType': 'audio/wav', 'data': base64Encode(await File(path).readAsBytes())}},
       ]
     }
-  ], limit: wait);
-  return r.text.trim();
+  ];
+  try {
+    final r = await gemini('gemini-3.8-flash', contents, limit: const Duration(seconds: 25));
+    return r.text.trim();
+  } on Blocked {
+    rethrow;
+  } catch (_) {
+    final r = await gemini('gemini-3.5-flash-lite', contents, limit: const Duration(seconds: 25));
+    return r.text.trim();
+  }
 }

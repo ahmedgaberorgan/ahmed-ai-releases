@@ -123,17 +123,20 @@ Future<String> freeChat(List<Map<String, String>> messages,
         if (remind) 'remind': true,
         if (remind) 'now': '${DateTime.now()}',
       });
-    final res = await client.send(req).timeout(firstWait ?? const Duration(seconds: 30));
+    final res = await client.send(req).timeout(firstWait ?? const Duration(seconds: 15));
     if (res.statusCode != 200) {
-      final body = await res.stream.bytesToString().timeout(const Duration(seconds: 15));
+      final body = await res.stream.bytesToString().timeout(const Duration(seconds: 10));
       String? why;
       try {
         why = jsonDecode(body)['error']['message'] as String?;
       } catch (_) {}
+      if (res.statusCode == 503 || res.statusCode == 502 || res.statusCode == 504) {
+        throw why ?? 'الموديل المجاني عليه ضغط دلوقتي (${res.statusCode})، جرّب تاني بعد شوية';
+      }
       throw why ?? 'خطأ ${res.statusCode}';
     }
     await for (final line in res.stream
-        .timeout(const Duration(seconds: 45))
+        .timeout(const Duration(seconds: 25))
         .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())) {
       final step = parser.addLine(line);

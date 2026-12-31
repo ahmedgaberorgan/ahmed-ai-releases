@@ -99,6 +99,9 @@ Future<String> _geminiVoice(String model, Line line) async {
     // الحد المجاني 3 طلبات في الدقيقة تقريباً: نستنى ونجرب مرة واحدة
     await Future.delayed(const Duration(seconds: 25));
     res = await _post(model, body);
+  } else if (res.statusCode == 503 || res.statusCode == 502 || res.statusCode == 504) {
+    await Future.delayed(const Duration(seconds: 4));
+    res = await _post(model, body);
   }
   final data = decode(res)['candidates'][0]['content']['parts'][0]['inlineData']['data'] as String;
   final path = await newPath('line.wav');
